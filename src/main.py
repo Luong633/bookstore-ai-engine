@@ -1,25 +1,47 @@
-import sys
-import numpy as np
-import pandas as pd
-from src.core.config import settings
+import json
+from pathlib import Path
+
+from src.core.hybrid_search import HybridRetriever
+from src.core.lexical_search import BM25Retriever
+from src.core.schemas import DocumentSchema
+from src.core.vector_store import BookVectorStore
+from src.data.pipeline import DataIngestionPipeline
 
 
-def verify_environment() -> None:
-    """Kiểm tra môi trường thực thi và cấu hình hệ thống Ngày 1."""
-    print("=" * 60)
-    print(f"🚀 KHỞI ĐỘNG HỆ THỐNG: {settings.APP_NAME}")
-    print(f"📌 Phiên bản: {settings.APP_VERSION} | Môi trường: {settings.ENVIRONMENT}")
-    print("=" * 60)
-    print(f"✔ Python Interpreter : {sys.executable}")
-    print(f"✔ Phiên bản Python   : {sys.version.split()[0]}")
-    print(f"✔ NumPy Version      : {np.__version__}")
-    print(f"✔ Pandas Version     : {pd.__version__}")
-    print(f"✔ Thư mục dữ liệu thô: {settings.RAW_DATA_DIR}")
-    print(f"✔ Mô hình Embedding  : {settings.EMBEDDING_MODEL_NAME}")
-    print(f"✔ Cấu hình Retrieval : Top-{settings.TOP_K_RETRIEVAL} -> Rerank Top-{settings.TOP_K_RERANK} (Kiểu dữ liệu: {type(settings.TOP_K_RERANK).__name__})")
-    print("=" * 60)
-    print("✅ NGÀY 1 HOÀN TẤT: Môi trường và Kiến trúc dự án đã sẵn sàng!")
+def run_demo() -> None:
+    """Chạy toàn trình hệ thống Bookstore AI Engine từ dữ liệu thô tới Hybrid Search."""
+    # 1. Chạy đường ống làm sạch, cắt nhỏ và lập chỉ mục BM25
+    pipeline = DataIngestionPipeline(chunk_size=250, chunk_overlap=40)
+    pipeline.run()
+
+    # 2. Nạp chỉ mục BM25 và danh sách chunks đã xử lý
+    bm25 = BM25Retriever.load_index("data/processed/bm25_index.json")
+    with Path("data/processed/books_chunks.json").open("r", encoding="utf-8") as f:
+        chunks = [DocumentSchema(**item) for item in json.load(f)]
+
+    # 3. Nạp các chunks vào Vector Database (ChromaDB)
+    vector_store = BookVectorStore(persist_dir="data/vector_db")
+    vector_store.upsert_documents(chunks)
+
+    # 4. Khởi tạo bộ máy Hybrid Search
+    engine = HybridRetriever(bm25_retriever=bm25, vector_store=vector_store)
+
+    sample_queries = [
+        "sách của Martin Kleppmann",
+        "hướng dẫn lập trình viên viết code đẹp và dễ bảo trì",
+        "nghệ thuật giao tiếp ứng xử trong cuộc sống",
+    ]
+
+    print("=== KẾT QUẢ TÌM KIẾM LAI (HYBRID SEARCH - RRF) ===")
+    for query in sample_queries:
+        print(f"\n🔍 Truy vấn: '{query}'")
+        hits = engine.search(query, top_k=2)
+        for idx, hit in enumerate(hits, start=1):
+            print(
+                f"  {idx}. [{hit.doc_id}] {hit.title} | "
+                f"BM25: {hit.lexical_score} | Vector: {hit.vector_score} | RRF: {hit.final_score}"
+            )
 
 
 if __name__ == "__main__":
-    verify_environment()
+    run_demo()
