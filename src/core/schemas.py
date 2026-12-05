@@ -65,3 +65,15 @@ class RAGResponseSchema(BaseModel):
     sources: list[SearchResultSchema] = Field(default_factory=list, description="Danh sách tài liệu tham khảo")
     process_time_ms: float = Field(..., ge=0.0)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class SearchResultSchema(BaseModel):
+    """Hợp đồng dữ liệu chuẩn cho mỗi kết quả tìm kiếm trả về."""
+
+    doc_id: str
+    title: str
+    content: str
+    lexical_score: float = Field(default=0.0, description="Điểm khớp từ khóa BM25")
+    vector_score: float = Field(default=0.0, description="Điểm tương đồng ngữ nghĩa")
+    rerank_score: float = Field(default=0.0, description="Điểm tinh lọc Cross-Encoder")
+    final_score: float = Field(..., description="Điểm tổng hợp cuối cùng để xếp hạng")
+    metadata: dict[str, Any] = Field(default_factory=dict)

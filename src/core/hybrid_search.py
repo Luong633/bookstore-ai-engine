@@ -1,6 +1,7 @@
 from typing import Any
 
 from src.core.lexical_search import BM25Retriever
+from src.core.reranker import CrossEncoderReranker
 from src.core.schemas import SearchResultSchema
 from src.core.vector_store import BookVectorStore
 
@@ -8,19 +9,21 @@ from src.core.vector_store import BookVectorStore
 class HybridRetriever:
     """
     Bộ tìm kiếm lai (Hybrid Search) hợp nhất BM25 (từ khóa) và ChromaDB (ngữ nghĩa)
-    bằng thuật toán Reciprocal Rank Fusion (RRF).
+    bằng thuật toán RRF, hỗ trợ tinh lọc bước 2 qua Cross-Encoder Reranker.
     """
 
     def __init__(
         self,
         bm25_retriever: BM25Retriever,
         vector_store: BookVectorStore,
+        reranker: CrossEncoderReranker | None = None,
         rrf_k: int = 60,
         bm25_weight: float = 1.0,
         vector_weight: float = 1.0,
     ) -> None:
         self.bm25_retriever = bm25_retriever
         self.vector_store = vector_store
+        self.reranker = reranker
         self.rrf_k = rrf_k
         self.bm25_weight = bm25_weight
         self.vector_weight = vector_weight
@@ -32,16 +35,12 @@ class HybridRetriever:
         category_filter: str | None = None,
         candidate_multiplier: int = 3,
     ) -> list[SearchResultSchema]:
-        """
-        Truy vấn đồng thời trên cả BM25 và Vector DB, sau đó trộn kết quả bằng RRF.
-        candidate_multiplier: Hệ số mở rộng tập ứng viên trước khi trộn để tăng độ chính xác.
-        """
+        """Truy vấn đồng thời BM25 + Vector DB, trộn RRF và tinh lọc bằng Reranker nếu có."""
         if not query_text.strip() or top_k <= 0:
             return []
 
         candidate_k = top_k * candidate_multiplier
 
-        # 1. Lấy tập ứng viên từ hai nguồn độc lập
         bm25_results = self.bm25_retriever.search(
             query_text=query_text,
             top_k=candidate_k,
@@ -53,7 +52,6 @@ class HybridRetriever:
             category_filter=category_filter,
         )
 
-        # 2. Tổng hợp điểm RRF và giữ lại đầy đủ điểm thành phần của từng tài liệu
         fused_map: dict[str, dict[str, Any]] = {}
 
         for rank, res in enumerate(bm25_results, start=1):
@@ -82,17 +80,15 @@ class HybridRetriever:
                     "rrf_score": rrf_contribution,
                 }
 
-        # 3. Sắp xếp giảm dần theo điểm RRF tổng hợp
         ranked_items = sorted(
             fused_map.items(),
             key=lambda item: item[1]["rrf_score"],
             reverse=True,
         )
 
-        # 4. Đóng gói về đúng hợp đồng SearchResultSchema
-        final_results: list[SearchResultSchema] = []
-        for doc_id, data in ranked_items[:top_k]:
-            final_results.append(
+        fused_results: list[SearchResultSchema] = []
+        for doc_id, data in ranked_items[:candidate_k]:
+            fused_results.append(
                 SearchResultSchema(
                     doc_id=doc_id,
                     title=data["title"],
@@ -104,4 +100,11 @@ class HybridRetriever:
                 )
             )
 
-        return final_results
+        if self.reranker is not None:
+            return self.reranker.rerank(
+                query_text=query_text,
+                candidates=fused_results,
+                top_k=top_k,
+            )
+
+        return fused_results[:top_k]
