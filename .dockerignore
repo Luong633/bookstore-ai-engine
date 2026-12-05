@@ -1,0 +1,12 @@
+.venv/
+.git/
+.gitignore
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+notebooks/
+tests/
+data/processed/
+data/vector_db/
+.env
