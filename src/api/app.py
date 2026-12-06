@@ -5,10 +5,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from src.core.hybrid_search import HybridRetriever
 from src.core.lexical_search import BM25Retriever
+from src.core.llm_client import GeminiClient, LLMClientError
+from src.core.rag_engine import BookstoreRAGEngine
+from src.core.recommender import BookRecommendationSchema, SemanticRecommender
+from src.core.reranker import CrossEncoderReranker
 from src.core.schemas import DocumentSchema, SearchResultSchema
 from src.core.vector_store import BookVectorStore
 from src.data.pipeline import DataIngestionPipeline
@@ -46,6 +50,10 @@ class SearchRequest(BaseModel):
         le=5.0,
         description="Trọng số ưu tiên cho tìm kiếm ngữ nghĩa Vector",
     )
+    use_reranker: bool = Field(
+        default=False,
+        description="Bật tầng tinh lọc Cross-Encoder Reranker để tối ưu độ chính xác Top-K",
+    )
 
 
 class SearchResponse(BaseModel):
@@ -57,12 +65,84 @@ class SearchResponse(BaseModel):
     results: list[SearchResultSchema]
 
 
+class ChatRequest(BaseModel):
+    """Hợp đồng dữ liệu đầu vào cho API hỏi đáp trợ lý nhà sách (RAG)."""
+
+    query: str = Field(
+        ...,
+        min_length=1,
+        max_length=1000,
+        description="Câu hỏi cần tư vấn hoặc tra cứu thông tin sách",
+        examples=["Tôi muốn học cách viết code sạch thì đọc sách nào?"],
+    )
+    top_k: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description="Số lượng đoạn trích dẫn tối đa đưa vào ngữ cảnh LLM",
+    )
+    category: str | None = Field(
+        default=None,
+        description="Giới hạn phạm vi tra cứu theo thể loại sách",
+    )
+
+
+class ChatResponse(BaseModel):
+    """Hợp đồng dữ liệu đầu ra của API hỏi đáp RAG có trích dẫn nguồn."""
+
+    query: str
+    answer: str
+    cited_doc_ids: list[str]
+    has_sufficient_info: bool
+    latency_ms: float
+    sources: list[SearchResultSchema]
+
+
+class RecommendationRequest(BaseModel):
+    """Hợp đồng dữ liệu đầu vào cho API gợi ý sách tương tự hoặc cá nhân hóa."""
+
+    book_id: str | None = Field(
+        default=None,
+        description="Mã sách đang xem (dùng cho chế độ gợi ý sách tương tự)",
+    )
+    viewed_book_ids: list[str] | None = Field(
+        default=None,
+        description="Danh sách mã sách đã xem (dùng cho chế độ cá nhân hóa User Profile)",
+    )
+    weights: list[float] | None = Field(
+        default=None,
+        description="Trọng số quan tâm tương ứng với từng sách trong viewed_book_ids",
+    )
+    top_k: int = Field(default=3, ge=1, le=20)
+    category: str | None = Field(default=None)
+
+    @model_validator(mode="after")
+    def validate_target_provided(self) -> "RecommendationRequest":
+        """Bắt buộc truyền ít nhất book_id hoặc viewed_book_ids."""
+        if not self.book_id and not self.viewed_book_ids:
+            raise ValueError(
+                "Phải cung cấp 'book_id' hoặc danh sách 'viewed_book_ids' không rỗng."
+            )
+        return self
+
+
+class RecommendationResponse(BaseModel):
+    """Hợp đồng dữ liệu đầu ra của API gợi ý sách."""
+
+    mode: str
+    total_results: int
+    latency_ms: float
+    recommendations: list[BookRecommendationSchema]
+
+
 def create_app(
     raw_csv_path: str | Path = "data/raw/books_raw.csv",
     processed_dir: str | Path = "data/processed",
     vector_db_dir: str | Path = "data/vector_db",
+    reranker: CrossEncoderReranker | None = None,
+    llm_client: GeminiClient | None = None,
 ) -> FastAPI:
-    """Factory khởi tạo ứng dụng FastAPI và quản lý vòng đời nạp chỉ mục AI."""
+    """Factory khởi tạo ứng dụng FastAPI và quản lý vòng đời các bộ máy AI."""
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -71,7 +151,6 @@ def create_app(
         chunks_path = proc_path / "books_chunks.json"
         clean_path = proc_path / "books_clean.json"
 
-        # Nếu chưa có chỉ mục trên ổ cứng, tự động chạy Pipeline khởi tạo
         if not bm25_path.exists() or not chunks_path.exists():
             pipeline = DataIngestionPipeline(chunk_size=250, chunk_overlap=40)
             pipeline.run(
@@ -89,18 +168,32 @@ def create_app(
                 chunks = [DocumentSchema(**item) for item in json.load(f)]
             vector_store.upsert_documents(chunks)
 
-        # Lưu bộ máy Hybrid Search vào trạng thái dùng chung của toàn ứng dụng
-        application.state.hybrid_engine = HybridRetriever(
+        active_reranker = reranker if reranker is not None else CrossEncoderReranker()
+        active_llm = llm_client if llm_client is not None else GeminiClient()
+
+        hybrid_with_rerank = HybridRetriever(
             bm25_retriever=bm25,
             vector_store=vector_store,
+            reranker=active_reranker,
         )
+
+        application.state.hybrid_engine = hybrid_with_rerank
+        application.state.rag_engine = BookstoreRAGEngine(
+            retriever=hybrid_with_rerank,
+            llm_client=active_llm,
+        )
+        application.state.recommender = SemanticRecommender(vector_store=vector_store)
+
         yield
+
         application.state.hybrid_engine = None
+        application.state.rag_engine = None
+        application.state.recommender = None
 
     application = FastAPI(
         title="Bookstore AI Engine API",
-        description="Dịch vụ tìm kiếm thông minh Hybrid Search (BM25 + ChromaDB HNSW + RRF)",
-        version="1.0.0",
+        description="Hệ thống AI Nhà sách: Hybrid Search + Cross-Encoder Reranker + Grounded RAG + Semantic Recommender",
+        version="2.0.0",
         lifespan=lifespan,
     )
 
@@ -124,7 +217,7 @@ def create_app(
         "/api/v1/search", response_model=SearchResponse, tags=["Search"]
     )
     def search_books(payload: SearchRequest, request: Request) -> SearchResponse:
-        """Tìm kiếm sách bằng thuật toán lai Hybrid Search (RRF)."""
+        """Tìm kiếm sách bằng Hybrid Search (RRF), tùy chọn bật Cross-Encoder Reranker."""
         engine: HybridRetriever | None = getattr(
             request.app.state, "hybrid_engine", None
         )
@@ -135,10 +228,11 @@ def create_app(
 
         start_time = time.perf_counter()
 
-        # Tạo bộ điều phối nhẹ theo trọng số của từng request (đảm bảo thread-safe)
+        active_reranker = engine.reranker if payload.use_reranker else None
         retriever = HybridRetriever(
             bm25_retriever=engine.bm25_retriever,
             vector_store=engine.vector_store,
+            reranker=active_reranker,
             rrf_k=engine.rrf_k,
             bm25_weight=payload.bm25_weight,
             vector_weight=payload.vector_weight,
@@ -155,6 +249,87 @@ def create_app(
             total_results=len(hits),
             latency_ms=elapsed_ms,
             results=hits,
+        )
+
+    @application.post(
+        "/api/v1/chat", response_model=ChatResponse, tags=["RAG Assistant"]
+    )
+    def chat_with_bookstore(payload: ChatRequest, request: Request) -> ChatResponse:
+        """Hỏi đáp tư vấn sách có trích dẫn nguồn và chống bịa đặt (Grounded RAG)."""
+        rag_engine: BookstoreRAGEngine | None = getattr(
+            request.app.state, "rag_engine", None
+        )
+        if rag_engine is None:
+            raise HTTPException(
+                status_code=503, detail="Bộ máy RAG chưa sẵn sàng."
+            )
+
+        start_time = time.perf_counter()
+        try:
+            rag_result = rag_engine.ask(
+                query=payload.query,
+                top_k=payload.top_k,
+                category_filter=payload.category,
+            )
+        except LLMClientError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Dịch vụ sinh ngôn ngữ (LLM) tạm thời gián đoạn: {exc}",
+            ) from exc
+
+        elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        return ChatResponse(
+            query=rag_result.query,
+            answer=rag_result.answer,
+            cited_doc_ids=rag_result.cited_doc_ids,
+            has_sufficient_info=rag_result.has_sufficient_info,
+            latency_ms=elapsed_ms,
+            sources=rag_result.sources,
+        )
+
+    @application.post(
+        "/api/v1/recommendations",
+        response_model=RecommendationResponse,
+        tags=["Recommendations"],
+    )
+    def recommend_books(
+        payload: RecommendationRequest, request: Request
+    ) -> RecommendationResponse:
+        """Gợi ý sách tương tự (book_id) hoặc cá nhân hóa theo lịch sử (viewed_book_ids)."""
+        recommender: SemanticRecommender | None = getattr(
+            request.app.state, "recommender", None
+        )
+        if recommender is None:
+            raise HTTPException(
+                status_code=503, detail="Bộ máy gợi ý chưa sẵn sàng."
+            )
+
+        start_time = time.perf_counter()
+        try:
+            if payload.viewed_book_ids:
+                mode = "user_profile"
+                recs = recommender.recommend_for_user(
+                    viewed_book_ids=payload.viewed_book_ids,
+                    weights=payload.weights,
+                    top_k=payload.top_k,
+                    category_filter=payload.category,
+                )
+            else:
+                mode = "similar_books"
+                recs = recommender.recommend_similar_books(
+                    book_id=str(payload.book_id),
+                    top_k=payload.top_k,
+                    category_filter=payload.category,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        return RecommendationResponse(
+            mode=mode,
+            total_results=len(recs),
+            latency_ms=elapsed_ms,
+            recommendations=recs,
         )
 
     return application
