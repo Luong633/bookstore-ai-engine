@@ -216,3 +216,41 @@ def test_recommendations_endpoint_rejects_empty_target(
         json={"top_k": 3},
     )
     assert response.status_code == 422
+
+def test_chat_endpoint_multi_turn_rewrites_follow_up_query(
+    api_client: TestClient, mock_llm: MagicMock
+) -> None:
+    """Kiểm tra hội thoại 2 lượt trên cùng session_id tự động viết lại câu hỏi nối tiếp."""
+    mock_llm.generate.side_effect = [
+        # Lượt 1: không có lịch sử -> chỉ gọi LLM 1 lần để sinh câu trả lời RAG
+        """{
+          "answer": "Bạn nên đọc cuốn Clean Code [B02_chunk_0].",
+          "cited_doc_ids": ["B02_chunk_0"],
+          "has_sufficient_info": true
+        }""",
+        # Lượt 2 (lần gọi 1): viết lại câu truy vấn nối tiếp
+        "Cuốn sách Clean Code giá bao nhiêu?",
+        # Lượt 2 (lần gọi 2): sinh câu trả lời RAG cho câu truy vấn đã viết lại
+        """{
+          "answer": "Cuốn Clean Code có giá 220.000đ [B02_chunk_0].",
+          "cited_doc_ids": ["B02_chunk_0"],
+          "has_sufficient_info": true
+        }""",
+    ]
+
+    res1 = api_client.post(
+        "/api/v1/chat",
+        json={"query": "Sách nào dạy viết code sạch?", "session_id": "sess_01"},
+    )
+    assert res1.status_code == 200
+    assert res1.json()["rewritten_query"] == "Sách nào dạy viết code sạch?"
+
+    res2 = api_client.post(
+        "/api/v1/chat",
+        json={"query": "Cuốn đó giá bao nhiêu?", "session_id": "sess_01"},
+    )
+    assert res2.status_code == 200
+    body2 = res2.json()
+    assert body2["query"] == "Cuốn đó giá bao nhiêu?"
+    assert body2["rewritten_query"] == "Cuốn sách Clean Code giá bao nhiêu?"
+    assert "220.000" in body2["answer"]

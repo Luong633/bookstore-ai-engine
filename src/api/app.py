@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 from src.core.hybrid_search import HybridRetriever
 from src.core.lexical_search import BM25Retriever
 from src.core.llm_client import GeminiClient, LLMClientError
+from src.core.memory import ContextualQueryRewriter, ConversationMemoryStore
 from src.core.rag_engine import BookstoreRAGEngine
 from src.core.recommender import BookRecommendationSchema, SemanticRecommender
 from src.core.reranker import CrossEncoderReranker
@@ -75,6 +76,13 @@ class ChatRequest(BaseModel):
         description="Câu hỏi cần tư vấn hoặc tra cứu thông tin sách",
         examples=["Tôi muốn học cách viết code sạch thì đọc sách nào?"],
     )
+    session_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        description="Mã phiên hội thoại để ghi nhớ ngữ cảnh các câu hỏi nối tiếp",
+        examples=["user_session_01"],
+    )
     top_k: int = Field(
         default=3,
         ge=1,
@@ -91,6 +99,8 @@ class ChatResponse(BaseModel):
     """Hợp đồng dữ liệu đầu ra của API hỏi đáp RAG có trích dẫn nguồn."""
 
     query: str
+    rewritten_query: str
+    session_id: str | None = None
     answer: str
     cited_doc_ids: list[str]
     has_sufficient_info: bool
@@ -183,12 +193,16 @@ def create_app(
             llm_client=active_llm,
         )
         application.state.recommender = SemanticRecommender(vector_store=vector_store)
+        application.state.memory_store = ConversationMemoryStore(max_turns=5)
+        application.state.query_rewriter = ContextualQueryRewriter(llm_client=active_llm)
 
         yield
 
         application.state.hybrid_engine = None
         application.state.rag_engine = None
         application.state.recommender = None
+        application.state.memory_store = None
+        application.state.query_rewriter = None
 
     application = FastAPI(
         title="Bookstore AI Engine API",
@@ -255,22 +269,43 @@ def create_app(
         "/api/v1/chat", response_model=ChatResponse, tags=["RAG Assistant"]
     )
     def chat_with_bookstore(payload: ChatRequest, request: Request) -> ChatResponse:
-        """Hỏi đáp tư vấn sách có trích dẫn nguồn và chống bịa đặt (Grounded RAG)."""
+        """Hỏi đáp tư vấn sách có trích dẫn nguồn, chống bịa đặt và nhớ ngữ cảnh đa lượt."""
         rag_engine: BookstoreRAGEngine | None = getattr(
             request.app.state, "rag_engine", None
         )
-        if rag_engine is None:
+        memory_store: ConversationMemoryStore | None = getattr(
+            request.app.state, "memory_store", None
+        )
+        query_rewriter: ContextualQueryRewriter | None = getattr(
+            request.app.state, "query_rewriter", None
+        )
+        if rag_engine is None or memory_store is None or query_rewriter is None:
             raise HTTPException(
                 status_code=503, detail="Bộ máy RAG chưa sẵn sàng."
             )
 
         start_time = time.perf_counter()
         try:
+            effective_query = payload.query.strip()
+            if payload.session_id:
+                history = memory_store.get_history(payload.session_id)
+                effective_query = query_rewriter.rewrite(
+                    query=effective_query,
+                    history=history,
+                )
+
             rag_result = rag_engine.ask(
-                query=payload.query,
+                query=effective_query,
                 top_k=payload.top_k,
                 category_filter=payload.category,
             )
+
+            if payload.session_id:
+                memory_store.append_turn(
+                    session_id=payload.session_id,
+                    user_query=payload.query,
+                    assistant_answer=rag_result.answer,
+                )
         except LLMClientError as exc:
             raise HTTPException(
                 status_code=502,
@@ -279,7 +314,9 @@ def create_app(
 
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
         return ChatResponse(
-            query=rag_result.query,
+            query=payload.query,
+            rewritten_query=effective_query,
+            session_id=payload.session_id,
             answer=rag_result.answer,
             cited_doc_ids=rag_result.cited_doc_ids,
             has_sufficient_info=rag_result.has_sufficient_info,
