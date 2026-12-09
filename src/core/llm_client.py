@@ -1,11 +1,11 @@
 import os
 import time
+from collections.abc import Iterator
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-# Nạp biến môi trường từ file .env ở thư mục gốc (nếu có)
 load_dotenv()
 
 
@@ -89,3 +89,43 @@ class GeminiClient:
         raise LLMClientError(
             f"Gọi Gemini API thất bại sau {self.max_retries} lần thử: {last_error}"
         ) from last_error
+
+    def generate_stream(
+        self,
+        prompt: str,
+        system_instruction: str | None = None,
+        temperature: float = 0.2,
+        top_p: float = 0.9,
+        max_output_tokens: int = 1024,
+    ) -> Iterator[str]:
+        """
+        Gửi câu lệnh tới Gemini và trả về từng mảnh văn bản (token chunks)
+        theo thời gian thực thông qua Python Generator.
+        """
+        if not prompt or not prompt.strip():
+            raise ValueError("Nội dung prompt không được để trống.")
+        if not (0.0 <= temperature <= 2.0):
+            raise ValueError("Tham số temperature phải nằm trong khoảng [0.0, 2.0].")
+        if not (0.0 < top_p <= 1.0):
+            raise ValueError("Tham số top_p phải nằm trong khoảng (0.0, 1.0].")
+
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=temperature,
+            top_p=top_p,
+            max_output_tokens=max_output_tokens,
+        )
+
+        try:
+            stream = self.client.models.generate_content_stream(
+                model=self.model_name,
+                contents=prompt,
+                config=config,
+            )
+            for chunk in stream:
+                if chunk.text:
+                    yield chunk.text
+        except Exception as exc:
+            raise LLMClientError(
+                f"Lỗi trong quá trình streaming từ Gemini API: {exc}"
+            ) from exc

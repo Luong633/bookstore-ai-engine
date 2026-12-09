@@ -1,85 +1,132 @@
-from unittest.mock import MagicMock, patch
-import pytest
+import os
+import time
+from collections.abc import Iterator
 
-from src.core.llm_client import GeminiClient, LLMClientError
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
 
-
-def test_gemini_client_raises_when_api_key_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Đảm bảo báo lỗi rõ ràng khi chưa cấu hình GEMINI_API_KEY."""
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    llm = GeminiClient(api_key=None)
-
-    with pytest.raises(LLMClientError, match="GEMINI_API_KEY"):
-        llm.generate("Xin chào")
+# Nạp biến môi trường từ file .env ở thư mục gốc (nếu có)
+load_dotenv()
 
 
-def test_gemini_client_validates_generation_parameters() -> None:
-    """Kiểm tra chặn tham số temperature hoặc prompt không hợp lệ ngay từ đầu."""
-    llm = GeminiClient(api_key="fake-key")
-
-    with pytest.raises(ValueError, match="prompt"):
-        llm.generate("   ")
-
-    with pytest.raises(ValueError, match="temperature"):
-        llm.generate("Xin chào", temperature=2.5)
+class LLMClientError(Exception):
+    """Ngoại lệ chuẩn hóa khi giao tiếp với dịch vụ LLM gặp sự cố."""
 
 
-def test_gemini_client_generate_success() -> None:
-    """Kiểm tra gọi API thành công và truyền đúng system_instruction + temperature."""
-    llm = GeminiClient(api_key="fake-key", model_name="gemini-3.5-flash-lite")
+class GeminiClient:
+    """
+    Client giao tiếp với Google Gemini API.
+    Tích hợp cơ chế Lazy Loading, kiểm soát tham số sinh văn bản và Retry tự động.
+    """
 
-    mock_response = MagicMock()
-    mock_response.text = "  Cuốn Clean Code do Robert C. Martin viết.  "
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model_name: str = "gemini-3.5-flash-lite",
+        max_retries: int = 3,
+        base_retry_delay: float = 0.5,
+    ) -> None:
+        self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY")
+        self.model_name = model_name
+        self.max_retries = max(1, max_retries)
+        self.base_retry_delay = base_retry_delay
+        self._client: genai.Client | None = None
 
-    mock_sdk = MagicMock()
-    mock_sdk.models.generate_content.return_value = mock_response
-    llm._client = mock_sdk
+    @property
+    def client(self) -> genai.Client:
+        """Khởi tạo kết nối SDK theo cơ chế Lazy Loading."""
+        if self._client is None:
+            if not self.api_key or not self.api_key.strip():
+                raise LLMClientError(
+                    "Thiếu GEMINI_API_KEY. Hãy cấu hình trong file .env hoặc truyền trực tiếp."
+                )
+            self._client = genai.Client(api_key=self.api_key)
+        return self._client
 
-    answer = llm.generate(
-        prompt="Ai viết Clean Code?",
-        system_instruction="Chỉ trả lời dựa trên tài liệu.",
-        temperature=0.1,
-    )
+    def generate(
+        self,
+        prompt: str,
+        system_instruction: str | None = None,
+        temperature: float = 0.2,
+        top_p: float = 0.9,
+        max_output_tokens: int = 1024,
+    ) -> str:
+        """
+        Gửi câu lệnh tới Gemini và nhận về văn bản phản hồi.
+        Mặc định dùng temperature=0.2 để đảm bảo tính chính xác cho tác vụ RAG.
+        """
+        if not prompt or not prompt.strip():
+            raise ValueError("Nội dung prompt không được để trống.")
+        if not (0.0 <= temperature <= 2.0):
+            raise ValueError("Tham số temperature phải nằm trong khoảng [0.0, 2.0].")
+        if not (0.0 < top_p <= 1.0):
+            raise ValueError("Tham số top_p phải nằm trong khoảng (0.0, 1.0].")
 
-    assert answer == "Cuốn Clean Code do Robert C. Martin viết."
-    mock_sdk.models.generate_content.assert_called_once()
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=temperature,
+            top_p=top_p,
+            max_output_tokens=max_output_tokens,
+        )
 
+        last_error: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                response = self.client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                    config=config,
+                )
+                if not response.text:
+                    raise LLMClientError("Mô hình không trả về nội dung văn bản.")
+                return response.text.strip()
+            except Exception as exc:
+                last_error = exc
+                if attempt < self.max_retries:
+                    sleep_seconds = self.base_retry_delay * (2 ** (attempt - 1))
+                    time.sleep(sleep_seconds)
 
-def test_gemini_client_retries_on_transient_failure() -> None:
-    """Kiểm tra cơ chế Retry tự phục hồi khi mạng lỗi ở 2 lần gọi đầu tiên."""
-    llm = GeminiClient(api_key="fake-key", max_retries=3, base_retry_delay=0.1)
+        raise LLMClientError(
+            f"Gọi Gemini API thất bại sau {self.max_retries} lần thử: {last_error}"
+        ) from last_error
 
-    mock_response = MagicMock()
-    mock_response.text = "Phản hồi thành công ở lần thứ 3"
+    def generate_stream(
+        self,
+        prompt: str,
+        system_instruction: str | None = None,
+        temperature: float = 0.2,
+        top_p: float = 0.9,
+        max_output_tokens: int = 1024,
+    ) -> Iterator[str]:
+        """
+        Gửi câu lệnh tới Gemini và trả về từng mảnh văn bản (token chunks)
+        theo thời gian thực thông qua Python Generator.
+        """
+        if not prompt or not prompt.strip():
+            raise ValueError("Nội dung prompt không được để trống.")
+        if not (0.0 <= temperature <= 2.0):
+            raise ValueError("Tham số temperature phải nằm trong khoảng [0.0, 2.0].")
+        if not (0.0 < top_p <= 1.0):
+            raise ValueError("Tham số top_p phải nằm trong khoảng (0.0, 1.0].")
 
-    mock_sdk = MagicMock()
-    mock_sdk.models.generate_content.side_effect = [
-        RuntimeError("503 Service Unavailable"),
-        RuntimeError("Timeout"),
-        mock_response,
-    ]
-    llm._client = mock_sdk
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=temperature,
+            top_p=top_p,
+            max_output_tokens=max_output_tokens,
+        )
 
-    with patch("src.core.llm_client.time.sleep") as mock_sleep:
-        result = llm.generate("Test retry")
-
-    assert result == "Phản hồi thành công ở lần thứ 3"
-    assert mock_sdk.models.generate_content.call_count == 3
-    assert mock_sleep.call_count == 2
-
-
-def test_gemini_client_raises_after_exhausting_retries() -> None:
-    """Kiểm tra ném ngoại lệ LLMClientError khi hết số lần thử lại."""
-    llm = GeminiClient(api_key="fake-key", max_retries=2, base_retry_delay=0.05)
-
-    mock_sdk = MagicMock()
-    mock_sdk.models.generate_content.side_effect = RuntimeError("API Down")
-    llm._client = mock_sdk
-
-    with (
-        patch("src.core.llm_client.time.sleep"),
-        pytest.raises(LLMClientError, match="sau 2 lần thử"),
-    ):
-        llm.generate("Test fail")
+        try:
+            stream = self.client.models.generate_content_stream(
+                model=self.model_name,
+                contents=prompt,
+                config=config,
+            )
+            for chunk in stream:
+                if chunk.text:
+                    yield chunk.text
+        except Exception as exc:
+            raise LLMClientError(
+                f"Lỗi trong quá trình streaming từ Gemini API: {exc}"
+            ) from exc

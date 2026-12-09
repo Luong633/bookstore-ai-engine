@@ -1,10 +1,11 @@
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from src.core.hybrid_search import HybridRetriever
@@ -17,7 +18,6 @@ from src.core.reranker import CrossEncoderReranker
 from src.core.schemas import DocumentSchema, SearchResultSchema
 from src.core.vector_store import BookVectorStore
 from src.data.pipeline import DataIngestionPipeline
-
 
 class SearchRequest(BaseModel):
     """Hợp đồng dữ liệu đầu vào cho API tìm kiếm."""
@@ -322,6 +322,80 @@ def create_app(
             has_sufficient_info=rag_result.has_sufficient_info,
             latency_ms=elapsed_ms,
             sources=rag_result.sources,
+        )
+
+    @application.post(
+        "/api/v1/chat/stream",
+        tags=["RAG Assistant"],
+        response_class=StreamingResponse,
+    )
+    def chat_stream_with_bookstore(
+        payload: ChatRequest, request: Request
+    ) -> StreamingResponse:
+        """Hỏi đáp tư vấn sách theo thời gian thực qua giao thức Server-Sent Events (SSE)."""
+        rag_engine: BookstoreRAGEngine | None = getattr(
+            request.app.state, "rag_engine", None
+        )
+        memory_store: ConversationMemoryStore | None = getattr(
+            request.app.state, "memory_store", None
+        )
+        query_rewriter: ContextualQueryRewriter | None = getattr(
+            request.app.state, "query_rewriter", None
+        )
+        if rag_engine is None or memory_store is None or query_rewriter is None:
+            raise HTTPException(
+                status_code=503, detail="Bộ máy RAG chưa sẵn sàng."
+            )
+
+        def event_generator() -> Iterator[str]:
+            start_time = time.perf_counter()
+            try:
+                effective_query = payload.query.strip()
+                if payload.session_id:
+                    history = memory_store.get_history(payload.session_id)
+                    effective_query = query_rewriter.rewrite(
+                        query=effective_query,
+                        history=history,
+                    )
+
+                meta_event = {
+                    "type": "metadata",
+                    "query": payload.query,
+                    "rewritten_query": effective_query,
+                    "session_id": payload.session_id,
+                }
+                yield f"data: {json.dumps(meta_event, ensure_ascii=False)}\n\n"
+
+                for event in rag_engine.ask_stream(
+                    query=effective_query,
+                    top_k=payload.top_k,
+                    category_filter=payload.category,
+                ):
+                    if event.get("type") == "done":
+                        event["latency_ms"] = round(
+                            (time.perf_counter() - start_time) * 1000, 2
+                        )
+                        if payload.session_id:
+                            memory_store.append_turn(
+                                session_id=payload.session_id,
+                                user_query=payload.query,
+                                assistant_answer=str(event.get("answer", "")),
+                            )
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            except LLMClientError as exc:
+                err_event = {
+                    "type": "error",
+                    "detail": f"Dịch vụ sinh ngôn ngữ (LLM) tạm thời gián đoạn: {exc}",
+                }
+                yield f"data: {json.dumps(err_event, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @application.post(
