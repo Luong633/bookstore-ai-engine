@@ -145,7 +145,7 @@ def render_chat_tab(category_filter: str | None) -> None:
                 json={
                     "query": user_prompt,
                     "session_id": st.session_state.session_id,
-                    "top_k": 3,
+                    "top_k": 10,
                     "category": category_filter,
                 },
                 stream=True,
