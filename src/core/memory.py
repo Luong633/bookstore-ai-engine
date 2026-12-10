@@ -1,3 +1,4 @@
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -95,5 +96,10 @@ class ContextualQueryRewriter:
             temperature=self.temperature,
             max_output_tokens=256,
         )
-        cleaned_result = rewritten.strip().strip('"').strip("'")
+        cleaned_result = (
+            re.sub(r"</?follow_up_query>", "", rewritten)
+            .strip()
+            .strip('"')
+            .strip("'")
+        )
         return cleaned_result if cleaned_result else clean_query
