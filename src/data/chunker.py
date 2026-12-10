@@ -109,13 +109,20 @@ class RecursiveTextChunker:
             total_chunks = len(text_chunks)
 
             for idx, chunk_text in enumerate(text_chunks):
-                # Sao chép metadata gốc và bổ sung thông tin truy vết chunk
+                # Sao chép metadata gốc, thông tin truy vết chunk và các thuộc tính định danh sách
                 chunk_metadata = {
                     **doc.metadata,
                     "parent_doc_id": doc.doc_id,
                     "chunk_index": idx,
                     "total_chunks": total_chunks,
                 }
+                if doc.author is not None:
+                    chunk_metadata["author"] = doc.author
+                if doc.category is not None:
+                    chunk_metadata["category"] = doc.category
+                if doc.price is not None:
+                    chunk_metadata["price"] = doc.price
+
                 chunked_docs.append(
                     DocumentSchema(
                         doc_id=f"{doc.doc_id}_chunk_{idx}",

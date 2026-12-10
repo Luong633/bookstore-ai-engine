@@ -116,16 +116,24 @@ class GeminiClient:
             max_output_tokens=max_output_tokens,
         )
 
-        try:
-            stream = self.client.models.generate_content_stream(
-                model=self.model_name,
-                contents=prompt,
-                config=config,
-            )
-            for chunk in stream:
-                if chunk.text:
-                    yield chunk.text
-        except Exception as exc:
-            raise LLMClientError(
-                f"Lỗi trong quá trình streaming từ Gemini API: {exc}"
-            ) from exc
+        for attempt in range(1, self.max_retries + 1):
+            has_yielded = False
+            try:
+                stream = self.client.models.generate_content_stream(
+                    model=self.model_name,
+                    contents=prompt,
+                    config=config,
+                )
+                for chunk in stream:
+                    if chunk.text:
+                        has_yielded = True
+                        yield chunk.text
+                return
+            except Exception as exc:
+                if not has_yielded and attempt < self.max_retries:
+                    sleep_seconds = self.base_retry_delay * (2 ** (attempt - 1))
+                    time.sleep(sleep_seconds)
+                    continue
+                raise LLMClientError(
+                    f"Lỗi trong quá trình streaming từ Gemini API: {exc}"
+                ) from exc
