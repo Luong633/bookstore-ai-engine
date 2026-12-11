@@ -1,16 +1,44 @@
 services:
-  bookstore-api:
+  api:
+    image: bookstore-ai-engine:latest
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: bookstore-ai-engine
+    container_name: bookstore-api
+    command: uvicorn src.api.app:app --host 0.0.0.0 --port 8000
     ports:
       - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - HF_HOME=/home/appuser/.cache/huggingface
     volumes:
-      - ./data/processed:/app/data/processed
-      - ./data/vector_db:/app/data/vector_db
-      - hf_model_cache:/app/.cache/huggingface
+      - bookstore_data:/app/data
+      - hf_model_cache:/home/appuser/.cache/huggingface
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    restart: unless-stopped
+
+  ui:
+    image: bookstore-ai-engine:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bookstore-ui
+    command: streamlit run src/ui/streamlit_app.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
+    ports:
+      - "8501:8501"
+    environment:
+      - BOOKSTORE_API_URL=http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
+  bookstore_data:
   hf_model_cache:

@@ -149,7 +149,7 @@ def render_chat_tab(category_filter: str | None) -> None:
                     "category": category_filter,
                 },
                 stream=True,
-                timeout=60,
+                timeout=(10, 180),
             ) as response:
                 if response.status_code != 200:
                     st.error(f"Lỗi từ máy chủ ({response.status_code}): {response.text}")
