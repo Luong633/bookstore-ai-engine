@@ -1,9 +1,10 @@
+import json
 import math
 import re
-import json
 from collections import Counter
-from src.core.schemas import DocumentSchema, SearchResultSchema
 from pathlib import Path
+
+from src.core.schemas import DocumentSchema, SearchResultSchema
 
 
 class BM25Retriever:
@@ -13,8 +14,6 @@ class BM25Retriever:
     """
 
     def __init__(self, k1: float = 1.5, b: float = 0.75) -> None:
-        # k1: Tham số kiểm soát độ bão hòa tần suất từ (thường chọn từ 1.2 đến 2.0)
-        # b: Tham số điều chỉnh mức độ phạt theo độ dài văn bản (từ 0.0 đến 1.0)
         self.k1 = k1
         self.b = b
         self.documents: list[DocumentSchema] = []
@@ -27,7 +26,6 @@ class BM25Retriever:
     @staticmethod
     def tokenize(text: str) -> list[str]:
         """Tách văn bản thành danh sách các từ (tokens) viết thường, bỏ dấu câu."""
-        # Giữ lại chữ cái (bao gồm tiếng Việt có dấu) và chữ số
         return re.findall(r"\w+", text.lower())
 
     def fit(self, documents: list[DocumentSchema]) -> None:
@@ -45,13 +43,11 @@ class BM25Retriever:
             return
 
         for doc in documents:
-            # Gộp tiêu đề, tác giả, thể loại và nội dung để tìm kiếm toàn diện
             full_text = f"{doc.title} {doc.author} {doc.category} {doc.content}"
             tokens = self.tokenize(full_text)
             self.tokenized_corpus.append(tokens)
             self.doc_len.append(len(tokens))
 
-            # Đếm số tài liệu chứa mỗi từ (mỗi từ chỉ tính 1 lần trên mỗi tài liệu)
             unique_tokens = set(tokens)
             for token in unique_tokens:
                 self.doc_freqs[token] = self.doc_freqs.get(token, 0) + 1
@@ -59,7 +55,6 @@ class BM25Retriever:
         num_docs = len(documents)
         self.avgdl = sum(self.doc_len) / num_docs
 
-        # Tính chỉ số IDF (Độ hiếm của từ) theo công thức chuẩn của BM25
         for token, freq in self.doc_freqs.items():
             idf_score = math.log((num_docs - freq + 0.5) / (freq + 0.5) + 1.0)
             self.idf[token] = idf_score
@@ -105,7 +100,6 @@ class BM25Retriever:
         scored_docs: list[tuple[float, DocumentSchema]] = []
 
         for idx, doc in enumerate(self.documents):
-            # Lọc theo thể loại nếu người dùng có truyền bộ lọc
             if (
                 category_filter
                 and doc.category.lower() != category_filter.lower()
@@ -113,11 +107,9 @@ class BM25Retriever:
                 continue
 
             score = self._score_document(query_tokens, idx)
-            # Chỉ giữ lại những tài liệu có ít nhất 1 từ khóa khớp (điểm > 0)
             if score > 0.0:
                 scored_docs.append((score, doc))
 
-        # Sắp xếp giảm dần theo điểm số BM25
         scored_docs.sort(key=lambda item: item[0], reverse=True)
 
         results: list[SearchResultSchema] = []
@@ -169,4 +161,6 @@ class BM25Retriever:
         retriever.documents = [
             DocumentSchema(**doc_data) for doc_data in payload["documents"]
         ]
+        if len(retriever.tokenized_corpus) != len(retriever.documents):
+            retriever.fit(retriever.documents)
         return retriever

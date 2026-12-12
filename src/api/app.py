@@ -400,6 +400,12 @@ def create_app(
                     "detail": f"Dịch vụ sinh ngôn ngữ (LLM) tạm thời gián đoạn: {exc}",
                 }
                 yield f"data: {json.dumps(err_event, ensure_ascii=False)}\n\n"
+            except Exception as exc:
+                err_event = {
+                    "type": "error",
+                    "detail": f"Lỗi xử lý nội bộ trong luồng AI: {exc}",
+                }
+                yield f"data: {json.dumps(err_event, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(
             event_generator(),

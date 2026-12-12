@@ -48,6 +48,8 @@ class DocumentSyncService:
         else:
             raw_pieces = self._fallback_sentence_chunk(cleaned_content)
 
+        category = str(metadata.get("category") or "Tổng hợp")
+        author = str(metadata.get("author") or "Chưa cập nhật")
         chunks: list[dict[str, Any]] = []
         for idx, piece in enumerate(raw_pieces):
             chunk_meta = {
@@ -61,6 +63,8 @@ class DocumentSyncService:
                     "doc_id": f"{book_id}_chunk_{idx}",
                     "parent_doc_id": book_id,
                     "title": title,
+                    "author": author,
+                    "category": category,
                     "content": piece,
                     "metadata": chunk_meta,
                 }
@@ -89,12 +93,19 @@ class DocumentSyncService:
     @staticmethod
     def _to_schema(chunk: dict[str, Any]) -> DocumentSchema:
         """Chuyển đổi chunk dict sang DocumentSchema chuẩn của dự án."""
-        return DocumentSchema(
-            doc_id=chunk["doc_id"],
-            title=chunk["title"],
-            content=chunk["content"],
-            metadata=chunk["metadata"],
-        )
+        meta = chunk.get("metadata", {})
+        category = str(chunk.get("category") or meta.get("category") or "Tổng hợp")
+        author = str(chunk.get("author") or meta.get("author") or "Chưa cập nhật")
+        kwargs: dict[str, Any] = {
+            "doc_id": chunk["doc_id"],
+            "title": chunk["title"],
+            "category": category,
+            "content": chunk["content"],
+            "metadata": meta,
+        }
+        if "author" in DocumentSchema.model_fields:
+            kwargs["author"] = author
+        return DocumentSchema(**kwargs)
 
     def _delete_from_vector_store(self, book_id: str) -> None:
         """Xóa toàn bộ chunk thuộc book_id khỏi Vector Store."""
@@ -136,7 +147,7 @@ class DocumentSyncService:
     def _sync_lexical_index(
         self, book_id: str, new_chunks: list[dict[str, Any]]
     ) -> None:
-        """Xóa chunk cũ và cập nhật nóng BM25 Index trong RAM + lưu đĩa."""
+        """Xóa chunk cũ và tính lại chỉ mục BM25 trong RAM + lưu ra đĩa."""
         if self.lexical_search is None or not hasattr(self.lexical_search, "documents"):
             return
 
@@ -153,7 +164,9 @@ class DocumentSyncService:
         )
         updated_docs = remaining + formatted_new
 
-        if hasattr(self.lexical_search, "build_index"):
+        if hasattr(self.lexical_search, "fit"):
+            self.lexical_search.fit(updated_docs)
+        elif hasattr(self.lexical_search, "build_index"):
             self.lexical_search.build_index(updated_docs)
         else:
             self.lexical_search.documents = updated_docs

@@ -1273,7 +1273,7 @@ def render_chat_tab(category_filter: str | None) -> None:
                     json={
                         "query": user_prompt,
                         "session_id": st.session_state.session_id,
-                        "top_k": 10,
+                        "top_k": 5,
                         "category": category_filter,
                     },
                     stream=True,
@@ -1329,6 +1329,17 @@ def render_chat_tab(category_filter: str | None) -> None:
                             status_placeholder.empty()
                             accumulated_text = str(event.get("answer", accumulated_text))
                             latency_ms = event.get("latency_ms")
+                            cited_ids = set(event.get("cited_doc_ids", []))
+                            sources = (
+                                [s for s in sources if s.get("doc_id") in cited_ids]
+                                if cited_ids
+                                else []
+                            )
+                            sources_placeholder.empty()
+                            if sources:
+                                _render_sources_expander(
+                                    sources, container=sources_placeholder
+                                )
                             if rewritten_query.strip() != user_prompt.strip():
                                 status_placeholder.caption(
                                     f"🔍 Truy vấn hiểu theo ngữ cảnh: *{rewritten_query}*"
