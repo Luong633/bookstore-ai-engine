@@ -8,6 +8,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
+from src.api.sync_routes import router as sync_router
+from src.core.document_sync import DocumentSyncService
 from src.core.hybrid_search import HybridRetriever
 from src.core.lexical_search import BM25Retriever
 from src.core.llm_client import GeminiClient, LLMClientError
@@ -18,6 +20,7 @@ from src.core.reranker import CrossEncoderReranker
 from src.core.schemas import DocumentSchema, SearchResultSchema
 from src.core.vector_store import BookVectorStore
 from src.data.pipeline import DataIngestionPipeline
+
 
 class SearchRequest(BaseModel):
     """Hợp đồng dữ liệu đầu vào cho API tìm kiếm."""
@@ -195,6 +198,11 @@ def create_app(
         application.state.recommender = SemanticRecommender(vector_store=vector_store)
         application.state.memory_store = ConversationMemoryStore(max_turns=5)
         application.state.query_rewriter = ContextualQueryRewriter(llm_client=active_llm)
+        application.state.sync_service = DocumentSyncService(
+            vector_store=vector_store,
+            lexical_search=bm25,
+            index_path=bm25_path,
+        )
 
         yield
 
@@ -203,10 +211,14 @@ def create_app(
         application.state.recommender = None
         application.state.memory_store = None
         application.state.query_rewriter = None
+        application.state.sync_service = None
 
     application = FastAPI(
         title="Bookstore AI Engine API",
-        description="Hệ thống AI Nhà sách: Hybrid Search + Cross-Encoder Reranker + Grounded RAG + Semantic Recommender",
+        description=(
+            "Hệ thống AI Nhà sách: Hybrid Search + Cross-Encoder Reranker "
+            "+ Grounded RAG + Semantic Recommender"
+        ),
         version="2.0.0",
         lifespan=lifespan,
     )
@@ -442,6 +454,8 @@ def create_app(
             latency_ms=elapsed_ms,
             recommendations=recs,
         )
+
+    application.include_router(sync_router)
 
     return application
 

@@ -640,6 +640,7 @@ def inject_custom_css(theme_mode: str) -> None:
             color: var(--text-main) !important;
             -webkit-text-fill-color: var(--text-main) !important;
             background: transparent !important;
+            caret-color: var(--accent-primary) !important;
         }}
 
         [data-testid="stChatInput"] textarea::placeholder {{
@@ -651,7 +652,7 @@ def inject_custom_css(theme_mode: str) -> None:
             fill: var(--accent-primary) !important;
         }}
 
-        /* Selectbox, TextInput, NumberInput, Radio, Checkbox */
+        /* Selectbox, TextInput, NumberInput, Slider, Radio, Checkbox */
         [data-testid="stSelectbox"] label p,
         [data-testid="stTextInput"] label p,
         [data-testid="stNumberInput"] label p,
@@ -665,11 +666,26 @@ def inject_custom_css(theme_mode: str) -> None:
 
         [data-baseweb="select"] > div,
         [data-testid="stTextInput"] [data-baseweb="input"],
-        [data-testid="stNumberInput"] [data-baseweb="input"] {{
+        [data-testid="stTextInput"] [data-baseweb="base-input"],
+        [data-testid="stTextInput"] [data-testid="stTextInputRootElement"],
+        [data-testid="stNumberInput"] [data-baseweb="input"],
+        [data-testid="stNumberInput"] [data-baseweb="base-input"],
+        [data-testid="stNumberInput"] [data-testid="stNumberInputContainer"],
+        [data-testid="stTextInput"] input,
+        [data-testid="stNumberInput"] input {{
             background: var(--input-bg) !important;
+            background-color: var(--input-bg) !important;
+            color: var(--text-main) !important;
+            -webkit-text-fill-color: var(--text-main) !important;
+            caret-color: var(--accent-primary) !important;
+        }}
+
+        [data-baseweb="select"] > div,
+        [data-testid="stTextInput"] [data-baseweb="input"],
+        [data-testid="stNumberInput"] [data-baseweb="input"] {{
             border: 1px solid var(--border-subtle) !important;
             border-radius: 12px !important;
-            color: var(--text-main) !important;
+            overflow: hidden;
             transition: border-color 0.25s ease, box-shadow 0.25s ease;
         }}
 
@@ -685,9 +701,7 @@ def inject_custom_css(theme_mode: str) -> None:
 
         [data-baseweb="select"] span,
         [data-baseweb="select"] div,
-        [data-baseweb="select"] svg,
-        [data-testid="stTextInput"] input,
-        [data-testid="stNumberInput"] input {{
+        [data-baseweb="select"] svg {{
             color: var(--text-main) !important;
             -webkit-text-fill-color: var(--text-main) !important;
             fill: var(--text-main) !important;
@@ -696,6 +710,39 @@ def inject_custom_css(theme_mode: str) -> None:
         [data-testid="stTextInput"] input::placeholder {{
             color: var(--text-muted) !important;
             -webkit-text-fill-color: var(--text-muted) !important;
+        }}
+
+        /* Chữ gợi ý "Press Enter to submit form", nút +/- của Top K và số trên Slider */
+        [data-testid="InputInstructions"],
+        [data-testid="InputInstructions"] span {{
+            color: var(--text-muted) !important;
+            background: transparent !important;
+        }}
+
+        [data-testid="stNumberInputStepDown"],
+        [data-testid="stNumberInputStepUp"] {{
+            background: var(--btn-bg) !important;
+            background-color: var(--btn-bg) !important;
+            color: var(--text-main) !important;
+            border-left: 1px solid var(--border-subtle) !important;
+            transition: background-color 0.2s ease;
+        }}
+
+        [data-testid="stNumberInputStepDown"]:hover,
+        [data-testid="stNumberInputStepUp"]:hover {{
+            background: var(--btn-hover-bg) !important;
+            background-color: var(--btn-hover-bg) !important;
+        }}
+
+        [data-testid="stNumberInputStepDown"] svg,
+        [data-testid="stNumberInputStepUp"] svg {{
+            fill: var(--text-main) !important;
+        }}
+
+        [data-testid="stSliderTickBarMin"],
+        [data-testid="stSliderTickBarMax"],
+        [data-testid="stSliderThumbValue"] {{
+            color: var(--text-muted) !important;
         }}
 
         [data-baseweb="popover"],
@@ -1123,18 +1170,20 @@ def _render_sources_expander(sources: list[dict[str, Any]], container: Any = st)
             doc_id = html.escape(str(src.get("doc_id", "")))
             title = html.escape(str(src.get("title", "")))
             score = html.escape(str(src.get("final_score", "")))
-            content = html.escape(str(src.get("content", "")))
+            content = html.escape(str(src.get("content", ""))).replace("\n", "<br>")
             st.markdown(
-                f"""
-                <div class="book-card" style="padding: 12px 14px; margin-bottom: 8px;">
-                    <div class="book-card-header" style="margin-bottom: 4px;">
-                        <span class="id-pill">{doc_id}</span>
-                        <span class="book-title" style="font-size: 0.96rem;">{title}</span>
-                        <span class="score-chip highlight">Score: {score}</span>
-                    </div>
-                    <div class="book-content" style="margin-bottom: 0; font-size: 0.87rem;">{content}</div>
-                </div>
-                """,
+                "".join(
+                    [
+                        '<div class="book-card" style="padding: 12px 14px; margin-bottom: 8px;">',
+                        '<div class="book-card-header" style="margin-bottom: 4px;">',
+                        f'<span class="id-pill">{doc_id}</span>',
+                        f'<span class="book-title" style="font-size: 0.96rem;">{title}</span>',
+                        f'<span class="score-chip highlight">Score: {score}</span>',
+                        "</div>",
+                        f'<div class="book-content" style="margin-bottom: 0; font-size: 0.87rem;">{content}</div>',
+                        "</div>",
+                    ]
+                ),
                 unsafe_allow_html=True,
             )
 
@@ -1384,32 +1433,34 @@ def render_search_tab(category_filter: str | None) -> None:
         doc_id_safe = html.escape(str(item.get("doc_id", "")))
         author_safe = html.escape(str(meta.get("author", "Không rõ tác giả")))
         price_safe = html.escape(str(meta.get("price", "Liên hệ")))
-        content_safe = html.escape(str(item.get("content", "")))
+        content_safe = html.escape(str(item.get("content", ""))).replace("\n", "<br>")
 
         left, right = st.columns([5, 1.2])
         with left:
             st.markdown(
-                f"""
-                <div class="book-card" style="animation-delay: {min(idx * 0.05, 0.35):.2f}s;">
-                    <div class="book-card-header">
-                        <span class="rank-badge">#{idx}</span>
-                        <span class="book-title">{title_safe}</span>
-                        <span class="id-pill">{book_id_safe}</span>
-                    </div>
-                    <div class="book-meta">
-                        Tác giả: <strong>{author_safe}</strong> &nbsp;•&nbsp;
-                        Giá: <strong>{price_safe}</strong> &nbsp;•&nbsp;
-                        Chunk: <span class="mono">{doc_id_safe}</span>
-                    </div>
-                    <div class="book-content">{content_safe}</div>
-                    <div class="score-row">
-                        <span class="score-chip highlight">Final: {item.get('final_score')}</span>
-                        <span class="score-chip">BM25: {item.get('bm25_score')}</span>
-                        <span class="score-chip">Vector: {item.get('vector_score')}</span>
-                        <span class="score-chip">Rerank: {item.get('rerank_score')}</span>
-                    </div>
-                </div>
-                """,
+                "".join(
+                    [
+                        f'<div class="book-card" style="animation-delay: {min(idx * 0.05, 0.35):.2f}s;">',
+                        '<div class="book-card-header">',
+                        f'<span class="rank-badge">#{idx}</span>',
+                        f'<span class="book-title">{title_safe}</span>',
+                        f'<span class="id-pill">{book_id_safe}</span>',
+                        "</div>",
+                        '<div class="book-meta">',
+                        f"Tác giả: <strong>{author_safe}</strong> &nbsp;•&nbsp; ",
+                        f"Giá: <strong>{price_safe}</strong> &nbsp;•&nbsp; ",
+                        f'Chunk: <span class="mono">{doc_id_safe}</span>',
+                        "</div>",
+                        f'<div class="book-content">{content_safe}</div>',
+                        '<div class="score-row">',
+                        f'<span class="score-chip highlight">Final: {item.get("final_score")}</span>',
+                        f'<span class="score-chip">BM25: {item.get("bm25_score")}</span>',
+                        f'<span class="score-chip">Vector: {item.get("vector_score")}</span>',
+                        f'<span class="score-chip">Rerank: {item.get("rerank_score")}</span>',
+                        "</div>",
+                        "</div>",
+                    ]
+                ),
                 unsafe_allow_html=True,
             )
         with right:
@@ -1524,25 +1575,27 @@ def _call_and_render_recommendations(payload: dict[str, Any]) -> None:
                 pct = round(score * 100, 1)
                 title_safe = html.escape(str(rec.get("title", "")))
                 book_id_safe = html.escape(str(rec.get("book_id", "")))
-                content_safe = html.escape(str(rec.get("content", "")))
+                content_safe = html.escape(str(rec.get("content", ""))).replace("\n", "<br>")
 
                 st.markdown(
-                    f"""
-                    <div class="rec-card" style="animation-delay: {min(idx * 0.06, 0.35):.2f}s;">
-                        <div class="book-card-header" style="justify-content: space-between;">
-                            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                                <span class="rank-badge">#{idx}</span>
-                                <span class="book-title">📘 {title_safe}</span>
-                                <span class="id-pill">{book_id_safe}</span>
-                            </div>
-                            <span class="score-chip highlight">Match: {pct}% ({score:.4f})</span>
-                        </div>
-                        <div class="sim-track">
-                            <div class="sim-fill" style="width: {pct}%;"></div>
-                        </div>
-                        <div class="book-content" style="margin-bottom: 0;">{content_safe}</div>
-                    </div>
-                    """,
+                    "".join(
+                        [
+                            f'<div class="rec-card" style="animation-delay: {min(idx * 0.06, 0.35):.2f}s;">',
+                            '<div class="book-card-header" style="justify-content: space-between;">',
+                            '<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">',
+                            f'<span class="rank-badge">#{idx}</span>',
+                            f'<span class="book-title">📘 {title_safe}</span>',
+                            f'<span class="id-pill">{book_id_safe}</span>',
+                            "</div>",
+                            f'<span class="score-chip highlight">Match: {pct}% ({score:.4f})</span>',
+                            "</div>",
+                            '<div class="sim-track">',
+                            f'<div class="sim-fill" style="width: {pct}%;"></div>',
+                            "</div>",
+                            f'<div class="book-content" style="margin-bottom: 0;">{content_safe}</div>',
+                            "</div>",
+                        ]
+                    ),
                     unsafe_allow_html=True,
                 )
         except requests.RequestException as exc:
