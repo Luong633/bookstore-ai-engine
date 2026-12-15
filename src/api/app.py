@@ -1,13 +1,18 @@
 import json
+import logging
+import os
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
+from src.api.security import APISecurityMiddleware, SlidingWindowRateLimiter
 from src.api.sync_routes import router as sync_router
 from src.core.document_sync import DocumentSyncService
 from src.core.hybrid_search import HybridRetriever
@@ -20,6 +25,8 @@ from src.core.reranker import CrossEncoderReranker
 from src.core.schemas import DocumentSchema, SearchResultSchema
 from src.core.vector_store import BookVectorStore
 from src.data.pipeline import DataIngestionPipeline
+
+logger = logging.getLogger(__name__)
 
 
 class SearchRequest(BaseModel):
@@ -148,12 +155,66 @@ class RecommendationResponse(BaseModel):
     recommendations: list[BookRecommendationSchema]
 
 
+def _register_exception_handlers(application: FastAPI) -> None:
+    """Đăng ký bộ xử lý ngoại lệ toàn cục chuẩn hóa JSON trả về cho client."""
+
+    @application.exception_handler(HTTPException)
+    async def http_exception_handler(
+        request: Request, exc: HTTPException
+    ) -> JSONResponse:
+        detail_msg = str(exc.detail)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error_code": f"HTTP_{exc.status_code}",
+                "message": detail_msg,
+                "detail": detail_msg,
+                "path": request.url.path,
+            },
+        )
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        encoded_errors = jsonable_encoder(exc.errors())
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error_code": "VALIDATION_ERROR",
+                "message": "Dữ liệu đầu vào không hợp lệ.",
+                "detail": encoded_errors,
+                "details": encoded_errors,
+                "path": request.url.path,
+            },
+        )
+
+    @application.exception_handler(Exception)
+    async def unhandled_exception_handler(
+        request: Request, exc: Exception
+    ) -> JSONResponse:
+        logger.exception("Lỗi không xác định tại %s: %s", request.url.path, exc)
+        msg = "Hệ thống gặp sự cố nội bộ. Vui lòng thử lại sau."
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error_code": "INTERNAL_SERVER_ERROR",
+                "message": msg,
+                "detail": msg,
+                "path": request.url.path,
+            },
+        )
+
+
 def create_app(
     raw_csv_path: str | Path = "data/raw/books_raw.csv",
     processed_dir: str | Path = "data/processed",
     vector_db_dir: str | Path = "data/vector_db",
     reranker: CrossEncoderReranker | None = None,
     llm_client: GeminiClient | None = None,
+    api_key: str | None = None,
+    rate_limit_max_requests: int = 30,
+    rate_limit_window_seconds: int = 60,
 ) -> FastAPI:
     """Factory khởi tạo ứng dụng FastAPI và quản lý vòng đời các bộ máy AI."""
 
@@ -219,9 +280,23 @@ def create_app(
             "Hệ thống AI Nhà sách: Hybrid Search + Cross-Encoder Reranker "
             "+ Grounded RAG + Semantic Recommender"
         ),
-        version="2.0.0",
+        version="2.1.0",
         lifespan=lifespan,
     )
+
+    resolved_api_key = (
+        api_key if api_key is not None else os.getenv("BOOKSTORE_API_KEY", "")
+    )
+    limiter = SlidingWindowRateLimiter(
+        max_requests=rate_limit_max_requests,
+        window_seconds=rate_limit_window_seconds,
+    )
+    application.add_middleware(
+        APISecurityMiddleware,
+        api_key=resolved_api_key,
+        rate_limiter=limiter,
+    )
+    _register_exception_handlers(application)
 
     @application.get("/health", tags=["System"])
     def health_check(request: Request) -> dict[str, str | int]:
