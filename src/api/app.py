@@ -13,6 +13,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from src.api.security import APISecurityMiddleware, SlidingWindowRateLimiter
+from src.api.observability import (
+    RequestTracingMiddleware,
+    configure_structured_logging,
+)
+
 from src.api.sync_routes import router as sync_router
 from src.core.document_sync import DocumentSyncService
 from src.core.hybrid_search import HybridRetriever
@@ -291,11 +296,23 @@ def create_app(
         max_requests=rate_limit_max_requests,
         window_seconds=rate_limit_window_seconds,
     )
+    configure_structured_logging()
+
+    resolved_api_key = (
+        api_key if api_key is not None else os.getenv("BOOKSTORE_API_KEY", "")
+    )
+    limiter = SlidingWindowRateLimiter(
+        max_requests=rate_limit_max_requests,
+        window_seconds=rate_limit_window_seconds,
+    )
     application.add_middleware(
         APISecurityMiddleware,
         api_key=resolved_api_key,
         rate_limiter=limiter,
     )
+    application.add_middleware(RequestTracingMiddleware)
+    _register_exception_handlers(application)
+
     _register_exception_handlers(application)
 
     @application.get("/health", tags=["System"])
