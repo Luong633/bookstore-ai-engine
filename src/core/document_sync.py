@@ -1,5 +1,6 @@
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ class DocumentSyncService:
         chunk_size: int = 250,
         chunk_overlap: int = 40,
         index_path: str | Path | None = None,
+        on_sync_callback: Callable[[], None] | None = None,
     ) -> None:
         self.vector_store = vector_store
         self.lexical_search = lexical_search
@@ -24,6 +26,7 @@ class DocumentSyncService:
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
         self.index_path = Path(index_path) if index_path else None
+        self.on_sync_callback = on_sync_callback
 
     @staticmethod
     def _clean_text(text: str) -> str:
@@ -210,6 +213,9 @@ class DocumentSyncService:
             self._upsert_to_vector_store(new_chunks)
             self._sync_lexical_index(normalized_id, new_chunks)
             chunks_created = len(new_chunks)
+
+        if self.on_sync_callback is not None:
+            self.on_sync_callback()
 
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
         return {

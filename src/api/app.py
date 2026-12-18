@@ -6,19 +6,19 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
-from src.api.security import APISecurityMiddleware, SlidingWindowRateLimiter
 from src.api.observability import (
     RequestTracingMiddleware,
     configure_structured_logging,
 )
-
+from src.api.security import APISecurityMiddleware, SlidingWindowRateLimiter
 from src.api.sync_routes import router as sync_router
+from src.core.cache import TTLLRUCache, build_cache_key
 from src.core.document_sync import DocumentSyncService
 from src.core.hybrid_search import HybridRetriever
 from src.core.lexical_search import BM25Retriever
@@ -220,6 +220,8 @@ def create_app(
     api_key: str | None = None,
     rate_limit_max_requests: int = 30,
     rate_limit_window_seconds: int = 60,
+    cache_max_size: int = 256,
+    cache_ttl_seconds: float = 300.0,
 ) -> FastAPI:
     """Factory khởi tạo ứng dụng FastAPI và quản lý vòng đời các bộ máy AI."""
 
@@ -256,6 +258,19 @@ def create_app(
             reranker=active_reranker,
         )
 
+        search_cache = TTLLRUCache(
+            max_size=cache_max_size,
+            ttl_seconds=cache_ttl_seconds,
+        )
+        chat_cache = TTLLRUCache(
+            max_size=cache_max_size,
+            ttl_seconds=cache_ttl_seconds,
+        )
+
+        def invalidate_caches() -> None:
+            search_cache.clear()
+            chat_cache.clear()
+
         application.state.hybrid_engine = hybrid_with_rerank
         application.state.rag_engine = BookstoreRAGEngine(
             retriever=hybrid_with_rerank,
@@ -264,10 +279,13 @@ def create_app(
         application.state.recommender = SemanticRecommender(vector_store=vector_store)
         application.state.memory_store = ConversationMemoryStore(max_turns=5)
         application.state.query_rewriter = ContextualQueryRewriter(llm_client=active_llm)
+        application.state.search_cache = search_cache
+        application.state.chat_cache = chat_cache
         application.state.sync_service = DocumentSyncService(
             vector_store=vector_store,
             lexical_search=bm25,
             index_path=bm25_path,
+            on_sync_callback=invalidate_caches,
         )
 
         yield
@@ -277,6 +295,8 @@ def create_app(
         application.state.recommender = None
         application.state.memory_store = None
         application.state.query_rewriter = None
+        application.state.search_cache = None
+        application.state.chat_cache = None
         application.state.sync_service = None
 
     application = FastAPI(
@@ -285,17 +305,10 @@ def create_app(
             "Hệ thống AI Nhà sách: Hybrid Search + Cross-Encoder Reranker "
             "+ Grounded RAG + Semantic Recommender"
         ),
-        version="2.1.0",
+        version="2.3.0",
         lifespan=lifespan,
     )
 
-    resolved_api_key = (
-        api_key if api_key is not None else os.getenv("BOOKSTORE_API_KEY", "")
-    )
-    limiter = SlidingWindowRateLimiter(
-        max_requests=rate_limit_max_requests,
-        window_seconds=rate_limit_window_seconds,
-    )
     configure_structured_logging()
 
     resolved_api_key = (
@@ -311,8 +324,6 @@ def create_app(
         rate_limiter=limiter,
     )
     application.add_middleware(RequestTracingMiddleware)
-    _register_exception_handlers(application)
-
     _register_exception_handlers(application)
 
     @application.get("/health", tags=["System"])
@@ -331,11 +342,27 @@ def create_app(
             "vector_documents": engine.vector_store.collection.count(),
         }
 
+    @application.get("/metrics", tags=["System"])
+    def get_metrics(request: Request) -> dict[str, dict[str, int | float]]:
+        """Trả về số liệu hiệu năng bộ nhớ đệm (Cache Telemetry)."""
+        s_cache: TTLLRUCache | None = getattr(request.app.state, "search_cache", None)
+        c_cache: TTLLRUCache | None = getattr(request.app.state, "chat_cache", None)
+        if s_cache is None or c_cache is None:
+            raise HTTPException(
+                status_code=503, detail="Hệ thống bộ nhớ đệm chưa sẵn sàng."
+            )
+        return {
+            "search_cache": s_cache.stats(),
+            "chat_cache": c_cache.stats(),
+        }
+
     @application.post(
         "/api/v1/search", response_model=SearchResponse, tags=["Search"]
     )
-    def search_books(payload: SearchRequest, request: Request) -> SearchResponse:
-        """Tìm kiếm sách bằng Hybrid Search (RRF), tùy chọn bật Cross-Encoder Reranker."""
+    def search_books(
+        payload: SearchRequest, request: Request, response: Response
+    ) -> SearchResponse:
+        """Tìm kiếm sách bằng Hybrid Search (RRF), tùy chọn bật Reranker và Cache."""
         engine: HybridRetriever | None = getattr(
             request.app.state, "hybrid_engine", None
         )
@@ -345,6 +372,33 @@ def create_app(
             )
 
         start_time = time.perf_counter()
+        cache: TTLLRUCache | None = getattr(request.app.state, "search_cache", None)
+        bypass_cache = "no-cache" in request.headers.get("cache-control", "").lower()
+        cache_key = build_cache_key(
+            "search",
+            query=payload.query,
+            top_k=payload.top_k,
+            category=payload.category,
+            bm25_weight=payload.bm25_weight,
+            vector_weight=payload.vector_weight,
+            use_reranker=payload.use_reranker,
+            rrf_k=engine.rrf_k,
+        )
+
+        cached_search = (
+            cache.get(cache_key) if cache is not None and not bypass_cache else None
+        )
+        if cached_search is not None:
+            response.headers["X-Cache"] = "HIT"
+            elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            return SearchResponse(
+                query=payload.query,
+                total_results=cached_search["total_results"],
+                latency_ms=elapsed_ms,
+                results=[
+                    SearchResultSchema(**item) for item in cached_search["results"]
+                ],
+            )
 
         active_reranker = engine.reranker if payload.use_reranker else None
         retriever = HybridRetriever(
@@ -361,6 +415,16 @@ def create_app(
             category_filter=payload.category,
         )
 
+        if cache is not None:
+            cache.set(
+                cache_key,
+                {
+                    "total_results": len(hits),
+                    "results": [hit.model_dump() for hit in hits],
+                },
+            )
+        response.headers["X-Cache"] = "BYPASS" if bypass_cache else "MISS"
+
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
         return SearchResponse(
             query=payload.query,
@@ -372,8 +436,10 @@ def create_app(
     @application.post(
         "/api/v1/chat", response_model=ChatResponse, tags=["RAG Assistant"]
     )
-    def chat_with_bookstore(payload: ChatRequest, request: Request) -> ChatResponse:
-        """Hỏi đáp tư vấn sách có trích dẫn nguồn, chống bịa đặt và nhớ ngữ cảnh đa lượt."""
+    def chat_with_bookstore(
+        payload: ChatRequest, request: Request, response: Response
+    ) -> ChatResponse:
+        """Hỏi đáp tư vấn sách có trích dẫn nguồn, nhớ ngữ cảnh đa lượt và Cache."""
         rag_engine: BookstoreRAGEngine | None = getattr(
             request.app.state, "rag_engine", None
         )
@@ -398,11 +464,59 @@ def create_app(
                     history=history,
                 )
 
+            cache: TTLLRUCache | None = getattr(request.app.state, "chat_cache", None)
+            bypass_cache = (
+                "no-cache" in request.headers.get("cache-control", "").lower()
+            )
+            cache_key = build_cache_key(
+                "chat",
+                query=effective_query,
+                top_k=payload.top_k,
+                category=payload.category,
+            )
+
+            cached_chat = (
+                cache.get(cache_key) if cache is not None and not bypass_cache else None
+            )
+            if cached_chat is not None:
+                response.headers["X-Cache"] = "HIT"
+                if payload.session_id:
+                    memory_store.append_turn(
+                        session_id=payload.session_id,
+                        user_query=payload.query,
+                        assistant_answer=cached_chat["answer"],
+                    )
+                elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                return ChatResponse(
+                    query=payload.query,
+                    rewritten_query=effective_query,
+                    session_id=payload.session_id,
+                    answer=cached_chat["answer"],
+                    cited_doc_ids=list(cached_chat["cited_doc_ids"]),
+                    has_sufficient_info=cached_chat["has_sufficient_info"],
+                    latency_ms=elapsed_ms,
+                    sources=[
+                        SearchResultSchema(**item) for item in cached_chat["sources"]
+                    ],
+                )
+
             rag_result = rag_engine.ask(
                 query=effective_query,
                 top_k=payload.top_k,
                 category_filter=payload.category,
             )
+
+            if cache is not None:
+                cache.set(
+                    cache_key,
+                    {
+                        "answer": rag_result.answer,
+                        "cited_doc_ids": list(rag_result.cited_doc_ids),
+                        "has_sufficient_info": rag_result.has_sufficient_info,
+                        "sources": [src.model_dump() for src in rag_result.sources],
+                    },
+                )
+            response.headers["X-Cache"] = "BYPASS" if bypass_cache else "MISS"
 
             if payload.session_id:
                 memory_store.append_turn(
