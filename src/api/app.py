@@ -2,13 +2,15 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
@@ -18,7 +20,7 @@ from src.api.observability import (
 )
 from src.api.security import APISecurityMiddleware, SlidingWindowRateLimiter
 from src.api.sync_routes import router as sync_router
-from src.core.cache import TTLLRUCache, build_cache_key
+from src.core.cache import build_cache_key
 from src.core.document_sync import DocumentSyncService
 from src.core.hybrid_search import HybridRetriever
 from src.core.lexical_search import BM25Retriever
@@ -28,6 +30,7 @@ from src.core.rag_engine import BookstoreRAGEngine
 from src.core.recommender import BookRecommendationSchema, SemanticRecommender
 from src.core.reranker import CrossEncoderReranker
 from src.core.schemas import DocumentSchema, SearchResultSchema
+from src.core.semantic_cache import SemanticTTLLRUCache
 from src.core.vector_store import BookVectorStore
 from src.data.pipeline import DataIngestionPipeline
 
@@ -160,6 +163,59 @@ class RecommendationResponse(BaseModel):
     recommendations: list[BookRecommendationSchema]
 
 
+def _resolve_cors_origins(cors_allowed_origins: list[str] | None) -> list[str]:
+    """Đọc danh sách origin CORS từ tham số, biến môi trường hoặc mặc định cục bộ."""
+    if cors_allowed_origins is not None:
+        return cors_allowed_origins
+    raw = os.getenv("BOOKSTORE_CORS_ORIGINS", "").strip()
+    if raw:
+        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return [
+        "http://localhost:8501",
+        "http://127.0.0.1:8501",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+
+
+def _resolve_query_embedder(vector_store: Any) -> Callable[[str], Any] | None:
+    """Tái sử dụng hàm embedding sẵn có trên BookVectorStore (không nạp model lần 2)."""
+    if hasattr(vector_store, "embed_query") and callable(vector_store.embed_query):
+        logger.info("SemanticCache gắn embedder từ vector_store.embed_query")
+        return lambda text: vector_store.embed_query(text)
+
+    for attr in ("encoder", "embedder", "embedding_model", "model"):
+        target = getattr(vector_store, attr, None)
+        if target is None:
+            continue
+        if hasattr(target, "encode_texts") and callable(target.encode_texts):
+            logger.info(
+                "SemanticCache gắn embedder từ vector_store.%s.encode_texts", attr
+            )
+            return lambda text, t=target: t.encode_texts([text])[0]
+        if hasattr(target, "embed_query") and callable(target.embed_query):
+            logger.info(
+                "SemanticCache gắn embedder từ vector_store.%s.embed_query", attr
+            )
+            return lambda text, t=target: t.embed_query(text)
+        if hasattr(target, "encode") and callable(target.encode):
+            logger.info("SemanticCache gắn embedder từ vector_store.%s.encode", attr)
+            return lambda text, t=target: t.encode(text)
+
+    collection = getattr(vector_store, "collection", None)
+    chroma_ef = getattr(collection, "_embedding_function", None)
+    if chroma_ef is not None and callable(chroma_ef):
+        logger.info("SemanticCache gắn embedder từ collection._embedding_function")
+        return lambda text, ef=chroma_ef: ef([text])
+
+    logger.warning(
+        "Không tìm thấy hàm embedding trên BookVectorStore; "
+        "SemanticCache tạm chạy chế độ Exact-only."
+    )
+    return None
+
+
+
 def _register_exception_handlers(application: FastAPI) -> None:
     """Đăng ký bộ xử lý ngoại lệ toàn cục chuẩn hóa JSON trả về cho client."""
 
@@ -222,6 +278,9 @@ def create_app(
     rate_limit_window_seconds: int = 60,
     cache_max_size: int = 256,
     cache_ttl_seconds: float = 300.0,
+    cache_similarity_threshold: float = 0.95,
+    query_embedder: Callable[[str], Any] | None = None,
+    cors_allowed_origins: list[str] | None = None,
 ) -> FastAPI:
     """Factory khởi tạo ứng dụng FastAPI và quản lý vòng đời các bộ máy AI."""
 
@@ -251,6 +310,11 @@ def create_app(
 
         active_reranker = reranker if reranker is not None else CrossEncoderReranker()
         active_llm = llm_client if llm_client is not None else GeminiClient()
+        active_embedder = (
+            query_embedder
+            if query_embedder is not None
+            else _resolve_query_embedder(vector_store)
+        )
 
         hybrid_with_rerank = HybridRetriever(
             bm25_retriever=bm25,
@@ -258,13 +322,17 @@ def create_app(
             reranker=active_reranker,
         )
 
-        search_cache = TTLLRUCache(
+        search_cache = SemanticTTLLRUCache(
             max_size=cache_max_size,
             ttl_seconds=cache_ttl_seconds,
+            similarity_threshold=cache_similarity_threshold,
+            embed_fn=active_embedder,
         )
-        chat_cache = TTLLRUCache(
+        chat_cache = SemanticTTLLRUCache(
             max_size=cache_max_size,
             ttl_seconds=cache_ttl_seconds,
+            similarity_threshold=cache_similarity_threshold,
+            embed_fn=active_embedder,
         )
 
         def invalidate_caches() -> None:
@@ -303,9 +371,9 @@ def create_app(
         title="Bookstore AI Engine API",
         description=(
             "Hệ thống AI Nhà sách: Hybrid Search + Cross-Encoder Reranker "
-            "+ Grounded RAG + Semantic Recommender"
+            "+ Grounded RAG + Semantic Recommender + Semantic Cache"
         ),
-        version="2.3.0",
+        version="2.4.0",
         lifespan=lifespan,
     )
 
@@ -318,10 +386,26 @@ def create_app(
         max_requests=rate_limit_max_requests,
         window_seconds=rate_limit_window_seconds,
     )
+    allowed_origins = _resolve_cors_origins(cors_allowed_origins)
+
     application.add_middleware(
         APISecurityMiddleware,
         api_key=resolved_api_key,
         rate_limiter=limiter,
+    )
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=allowed_origins,
+        allow_credentials=all(origin != "*" for origin in allowed_origins),
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["*"],
+        expose_headers=[
+            "X-Request-ID",
+            "X-Process-Time-Ms",
+            "X-Cache",
+            "X-Cache-Type",
+            "X-Cache-Similarity",
+        ],
     )
     application.add_middleware(RequestTracingMiddleware)
     _register_exception_handlers(application)
@@ -343,10 +427,14 @@ def create_app(
         }
 
     @application.get("/metrics", tags=["System"])
-    def get_metrics(request: Request) -> dict[str, dict[str, int | float]]:
-        """Trả về số liệu hiệu năng bộ nhớ đệm (Cache Telemetry)."""
-        s_cache: TTLLRUCache | None = getattr(request.app.state, "search_cache", None)
-        c_cache: TTLLRUCache | None = getattr(request.app.state, "chat_cache", None)
+    def get_metrics(request: Request) -> dict[str, dict[str, int | float | bool]]:
+        """Trả về số liệu hiệu năng bộ nhớ đệm Exact + Semantic Cache."""
+        s_cache: SemanticTTLLRUCache | None = getattr(
+            request.app.state, "search_cache", None
+        )
+        c_cache: SemanticTTLLRUCache | None = getattr(
+            request.app.state, "chat_cache", None
+        )
         if s_cache is None or c_cache is None:
             raise HTTPException(
                 status_code=503, detail="Hệ thống bộ nhớ đệm chưa sẵn sàng."
@@ -362,7 +450,7 @@ def create_app(
     def search_books(
         payload: SearchRequest, request: Request, response: Response
     ) -> SearchResponse:
-        """Tìm kiếm sách bằng Hybrid Search (RRF), tùy chọn bật Reranker và Cache."""
+        """Tìm kiếm sách Hybrid Search (RRF), tùy chọn Reranker và Semantic Cache."""
         engine: HybridRetriever | None = getattr(
             request.app.state, "hybrid_engine", None
         )
@@ -372,11 +460,12 @@ def create_app(
             )
 
         start_time = time.perf_counter()
-        cache: TTLLRUCache | None = getattr(request.app.state, "search_cache", None)
+        cache: SemanticTTLLRUCache | None = getattr(
+            request.app.state, "search_cache", None
+        )
         bypass_cache = "no-cache" in request.headers.get("cache-control", "").lower()
-        cache_key = build_cache_key(
+        namespace = build_cache_key(
             "search",
-            query=payload.query,
             top_k=payload.top_k,
             category=payload.category,
             bm25_weight=payload.bm25_weight,
@@ -385,18 +474,22 @@ def create_app(
             rrf_k=engine.rrf_k,
         )
 
-        cached_search = (
-            cache.get(cache_key) if cache is not None and not bypass_cache else None
-        )
-        if cached_search is not None:
+        lookup = None
+        query_vec = None
+        if cache is not None and not bypass_cache:
+            lookup, query_vec = cache.get_with_meta(namespace, payload.query)
+
+        if lookup is not None and lookup.value is not None:
             response.headers["X-Cache"] = "HIT"
+            response.headers["X-Cache-Type"] = lookup.hit_type
+            response.headers["X-Cache-Similarity"] = f"{lookup.similarity:.4f}"
             elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
             return SearchResponse(
                 query=payload.query,
-                total_results=cached_search["total_results"],
+                total_results=lookup.value["total_results"],
                 latency_ms=elapsed_ms,
                 results=[
-                    SearchResultSchema(**item) for item in cached_search["results"]
+                    SearchResultSchema(**item) for item in lookup.value["results"]
                 ],
             )
 
@@ -417,13 +510,20 @@ def create_app(
 
         if cache is not None:
             cache.set(
-                cache_key,
+                namespace,
+                payload.query,
                 {
                     "total_results": len(hits),
                     "results": [hit.model_dump() for hit in hits],
                 },
+                vector=query_vec,
+                auto_embed=bypass_cache,
             )
+
         response.headers["X-Cache"] = "BYPASS" if bypass_cache else "MISS"
+        response.headers["X-Cache-Type"] = "BYPASS" if bypass_cache else "MISS"
+        if lookup is not None:
+            response.headers["X-Cache-Similarity"] = f"{lookup.similarity:.4f}"
 
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
         return SearchResponse(
@@ -439,7 +539,7 @@ def create_app(
     def chat_with_bookstore(
         payload: ChatRequest, request: Request, response: Response
     ) -> ChatResponse:
-        """Hỏi đáp tư vấn sách có trích dẫn nguồn, nhớ ngữ cảnh đa lượt và Cache."""
+        """Hỏi đáp tư vấn sách có trích dẫn nguồn, nhớ ngữ cảnh và Semantic Cache."""
         rag_engine: BookstoreRAGEngine | None = getattr(
             request.app.state, "rag_engine", None
         )
@@ -464,39 +564,44 @@ def create_app(
                     history=history,
                 )
 
-            cache: TTLLRUCache | None = getattr(request.app.state, "chat_cache", None)
+            cache: SemanticTTLLRUCache | None = getattr(
+                request.app.state, "chat_cache", None
+            )
             bypass_cache = (
                 "no-cache" in request.headers.get("cache-control", "").lower()
             )
-            cache_key = build_cache_key(
+            namespace = build_cache_key(
                 "chat",
-                query=effective_query,
                 top_k=payload.top_k,
                 category=payload.category,
             )
 
-            cached_chat = (
-                cache.get(cache_key) if cache is not None and not bypass_cache else None
-            )
-            if cached_chat is not None:
+            lookup = None
+            query_vec = None
+            if cache is not None and not bypass_cache:
+                lookup, query_vec = cache.get_with_meta(namespace, effective_query)
+
+            if lookup is not None and lookup.value is not None:
                 response.headers["X-Cache"] = "HIT"
+                response.headers["X-Cache-Type"] = lookup.hit_type
+                response.headers["X-Cache-Similarity"] = f"{lookup.similarity:.4f}"
                 if payload.session_id:
                     memory_store.append_turn(
                         session_id=payload.session_id,
                         user_query=payload.query,
-                        assistant_answer=cached_chat["answer"],
+                        assistant_answer=lookup.value["answer"],
                     )
                 elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 return ChatResponse(
                     query=payload.query,
                     rewritten_query=effective_query,
                     session_id=payload.session_id,
-                    answer=cached_chat["answer"],
-                    cited_doc_ids=list(cached_chat["cited_doc_ids"]),
-                    has_sufficient_info=cached_chat["has_sufficient_info"],
+                    answer=lookup.value["answer"],
+                    cited_doc_ids=list(lookup.value["cited_doc_ids"]),
+                    has_sufficient_info=lookup.value["has_sufficient_info"],
                     latency_ms=elapsed_ms,
                     sources=[
-                        SearchResultSchema(**item) for item in cached_chat["sources"]
+                        SearchResultSchema(**item) for item in lookup.value["sources"]
                     ],
                 )
 
@@ -508,15 +613,22 @@ def create_app(
 
             if cache is not None:
                 cache.set(
-                    cache_key,
+                    namespace,
+                    effective_query,
                     {
                         "answer": rag_result.answer,
                         "cited_doc_ids": list(rag_result.cited_doc_ids),
                         "has_sufficient_info": rag_result.has_sufficient_info,
                         "sources": [src.model_dump() for src in rag_result.sources],
                     },
+                    vector=query_vec,
+                    auto_embed=bypass_cache,
                 )
+
             response.headers["X-Cache"] = "BYPASS" if bypass_cache else "MISS"
+            response.headers["X-Cache-Type"] = "BYPASS" if bypass_cache else "MISS"
+            if lookup is not None:
+                response.headers["X-Cache-Similarity"] = f"{lookup.similarity:.4f}"
 
             if payload.session_id:
                 memory_store.append_turn(

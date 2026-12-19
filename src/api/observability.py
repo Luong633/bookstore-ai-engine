@@ -54,7 +54,7 @@ def configure_structured_logging(level: int = logging.INFO) -> None:
 
 class RequestTracingMiddleware:
     """
-    Pure ASGI Middleware gán X-Request-ID và ghi log truy vết JSON
+    Pure ASGI Middleware gán X-Request-ID, X-Process-Time-Ms và ghi access log JSON
     cho mọi HTTP request (bao gồm cả SSE streaming và lỗi từ Security Middleware).
     """
 
@@ -98,19 +98,29 @@ class RequestTracingMiddleware:
         path = str(scope.get("path", ""))
         client_ip = self._extract_client_ip(scope)
 
-        async def send_with_request_id(message: Message) -> None:
+        async def send_with_tracing_headers(message: Message) -> None:
             nonlocal status_code
             if message["type"] == "http.response.start":
                 status_code = int(message.get("status", 200))
                 headers = list(message.get("headers", []))
-                has_req_id = any(k.lower() == b"x-request-id" for k, _ in headers)
-                if not has_req_id:
+
+                if not any(k.lower() == b"x-request-id" for k, _ in headers):
                     headers.append((b"x-request-id", req_id.encode("ascii")))
+
+                process_time_ms = round((time.perf_counter() - start_time) * 1000, 2)
+                if not any(k.lower() == b"x-process-time-ms" for k, _ in headers):
+                    headers.append(
+                        (
+                            b"x-process-time-ms",
+                            f"{process_time_ms:.2f}".encode("ascii"),
+                        )
+                    )
+
                 message = {**message, "headers": headers}
             await send(message)
 
         try:
-            await self.app(scope, receive, send_with_request_id)
+            await self.app(scope, receive, send_with_tracing_headers)
         finally:
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             self.logger.info(
