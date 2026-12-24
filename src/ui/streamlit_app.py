@@ -40,6 +40,13 @@ def extract_parent_book_id(doc_id: str, metadata: dict[str, Any] | None = None) 
     return doc_id.split("_chunk_")[0]
 
 
+def build_api_headers(api_key: str | None = None) -> dict[str, str]:
+    """Tạo HTTP header X-API-Key khi BOOKSTORE_API_KEY được cấu hình."""
+    raw = os.getenv("BOOKSTORE_API_KEY", "") if api_key is None else api_key
+    key = raw.strip()
+    return {"X-API-Key": key} if key else {}
+
+
 def fetch_backend_health(base_url: str = API_BASE_URL) -> dict[str, Any] | None:
     """Kiểm tra trạng thái kết nối tới FastAPI Backend."""
     try:
@@ -1276,6 +1283,7 @@ def render_chat_tab(category_filter: str | None) -> None:
                         "top_k": 5,
                         "category": category_filter,
                     },
+                    headers=build_api_headers(),
                     stream=True,
                     timeout=(10, 180),
                 ) as response:
@@ -1408,6 +1416,7 @@ def render_search_tab(category_filter: str | None) -> None:
                         "vector_weight": vec_w,
                         "use_reranker": use_reranker,
                     },
+                    headers=build_api_headers(),
                     timeout=30,
                 )
                 if res.status_code != 200:
@@ -1565,6 +1574,7 @@ def _call_and_render_recommendations(payload: dict[str, Any]) -> None:
             res = requests.post(
                 f"{API_BASE_URL}/api/v1/recommendations",
                 json=payload,
+                headers=build_api_headers(),
                 timeout=20,
             )
             if res.status_code != 200:

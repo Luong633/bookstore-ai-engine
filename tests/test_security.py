@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 
@@ -17,10 +18,15 @@ class DummyLLM:
 
 
 class DummyReranker:
-    """Stub Reranker."""
+    """Stub Reranker khớp đúng tham số query_text/candidates từ HybridRetriever."""
 
-    def rerank(self, query: str, results: list, top_k: int = 5) -> list:
-        return results[:top_k]
+    def rerank(
+        self,
+        query_text: str,
+        candidates: list[Any],
+        top_k: int = 5,
+    ) -> list[Any]:
+        return list(candidates)[:top_k]
 
 
 def _build_secured_client(
@@ -31,8 +37,10 @@ def _build_secured_client(
 ) -> TestClient:
     raw_csv = tmp_path / "books_raw.csv"
     raw_csv.write_text(
-        "doc_id,title,author,category,price,description\n"
-        "B01,Clean Code,Robert C. Martin,Software Engineering,220000,Sách viết mã sạch.\n",
+        "doc_id,title,author,category,price,content,isbn\n"
+        'B01,"Clean Code",Robert C. Martin,Software Engineering,220000,'
+        '"<p>Clean Code là cuốn sách kinh điển hướng dẫn cách viết '
+        'mã nguồn sạch, dễ đọc, dễ bảo trì.</p>",978-0132350884\n',
         encoding="utf-8",
     )
     app = create_app(
@@ -52,7 +60,9 @@ def test_health_endpoint_is_public_without_api_key(tmp_path: Path) -> None:
     with _build_secured_client(tmp_path) as client:
         resp = client.get("/health")
         assert resp.status_code == 200
-        assert resp.json()["status"] == "healthy"
+        body = resp.json()
+        assert body["status"] == "healthy"
+        assert body["vector_documents"] > 0
 
 
 def test_protected_endpoint_rejects_missing_or_wrong_api_key(tmp_path: Path) -> None:
@@ -61,6 +71,7 @@ def test_protected_endpoint_rejects_missing_or_wrong_api_key(tmp_path: Path) -> 
         res_missing = client.post("/api/v1/search", json={"query": "Clean Code"})
         assert res_missing.status_code == 401
         assert res_missing.json()["error_code"] == "UNAUTHORIZED"
+        assert "X-Request-ID" in res_missing.headers
 
         # Sai giá trị X-API-Key
         res_wrong = client.post(
@@ -70,13 +81,15 @@ def test_protected_endpoint_rejects_missing_or_wrong_api_key(tmp_path: Path) -> 
         )
         assert res_wrong.status_code == 401
 
-        # Đúng giá trị X-API-Key
+        # Đúng giá trị X-API-Key và dữ liệu thực sự đã được lập chỉ mục
         res_valid = client.post(
             "/api/v1/search",
             json={"query": "Clean Code"},
             headers={"X-API-Key": "my-secret-2026"},
         )
         assert res_valid.status_code == 200
+        assert res_valid.json()["total_results"] >= 1
+        assert float(res_valid.headers["X-Process-Time-Ms"]) >= 0.0
 
 
 def test_rate_limiter_blocks_excess_requests_with_429(tmp_path: Path) -> None:
