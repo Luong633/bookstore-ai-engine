@@ -12,15 +12,17 @@ services:
       - .env
     environment:
       - HF_HOME=/home/appuser/.cache/huggingface
+      - BOOKSTORE_CORS_ORIGINS=${BOOKSTORE_CORS_ORIGINS:-http://localhost:8501,http://127.0.0.1:8501,http://localhost:3000,http://127.0.0.1:3000}
     volumes:
-      - bookstore_data:/app/data
+      - bookstore_processed:/app/data/processed
+      - bookstore_vector_db:/app/data/vector_db
       - hf_model_cache:/home/appuser/.cache/huggingface
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 15s
       timeout: 5s
-      retries: 5
-      start_period: 40s
+      retries: 6
+      start_period: 120s
     restart: unless-stopped
 
   ui:
@@ -34,11 +36,19 @@ services:
       - "8501:8501"
     environment:
       - BOOKSTORE_API_URL=http://api:8000
+      - BOOKSTORE_API_KEY=${BOOKSTORE_API_KEY:-}
     depends_on:
       api:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     restart: unless-stopped
 
 volumes:
-  bookstore_data:
+  bookstore_processed:
+  bookstore_vector_db:
   hf_model_cache:
