@@ -37,3 +37,7 @@ services:
           type: web
           name: bookstore-ai-api
           envVarKey: BOOKSTORE_API_KEY
+      - key: TOKENIZERS_PARALLELISM
+        value: "false"
+      - key: OMP_NUM_THREADS
+        value: "1"
