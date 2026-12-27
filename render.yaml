@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: bookstore-ai-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: 'sh -c "exec uvicorn src.api.app:app --host 0.0.0.0 --port ${PORT:-8000}"'
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: HF_HOME
+        value: /home/appuser/.cache/huggingface
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: BOOKSTORE_API_KEY
+        generateValue: true
+      - key: BOOKSTORE_CORS_ORIGINS
+        sync: false
+
+  - type: web
+    name: bookstore-ai-ui
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: 'sh -c "exec streamlit run src/ui/streamlit_app.py --server.address 0.0.0.0 --server.port ${PORT:-8501} --server.headless true --browser.gatherUsageStats false"'
+    healthCheckPath: /_stcore/health
+    autoDeploy: true
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: BOOKSTORE_API_URL
+        sync: false
+      - key: BOOKSTORE_API_KEY
+        fromService:
+          type: web
+          name: bookstore-ai-api
+          envVarKey: BOOKSTORE_API_KEY

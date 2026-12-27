@@ -56,3 +56,33 @@ def test_docker_compose_orchestrates_api_and_ui_services() -> None:
     assert services["ui"]["depends_on"]["api"]["condition"] == "service_healthy"
     assert "healthcheck" in services["api"]
     assert "healthcheck" in services["ui"]
+
+def test_render_blueprint_configures_api_and_ui() -> None:
+    """Kiểm tra render.yaml cấu hình đúng 2 service tách biệt, cổng $PORT và secrets an toàn."""
+    render_path = PROJECT_ROOT / "render.yaml"
+    assert render_path.exists(), "Thiếu tệp render.yaml ở thư mục gốc."
+
+    data = yaml.safe_load(render_path.read_text(encoding="utf-8"))
+    services = {svc["name"]: svc for svc in data.get("services", [])}
+
+    assert "bookstore-ai-api" in services
+    assert "bookstore-ai-ui" in services
+
+    api = services["bookstore-ai-api"]
+    ui = services["bookstore-ai-ui"]
+
+    assert api["runtime"] == "docker"
+    assert ui["runtime"] == "docker"
+    assert "${PORT:-8000}" in api["dockerCommand"]
+    assert "${PORT:-8501}" in ui["dockerCommand"]
+    assert api["healthCheckPath"] == "/health"
+    assert ui["healthCheckPath"] == "/_stcore/health"
+
+    api_env = {item["key"]: item for item in api["envVars"]}
+    ui_env = {item["key"]: item for item in ui["envVars"]}
+
+    assert api_env["GEMINI_API_KEY"].get("sync") is False
+    assert api_env["BOOKSTORE_API_KEY"].get("generateValue") is True
+    assert ui_env["BOOKSTORE_API_KEY"]["fromService"]["name"] == "bookstore-ai-api"
+    assert ui_env["BOOKSTORE_API_KEY"]["fromService"]["envVarKey"] == "BOOKSTORE_API_KEY"
+    assert ui_env["BOOKSTORE_API_URL"].get("sync") is False

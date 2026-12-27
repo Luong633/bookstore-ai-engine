@@ -7,7 +7,7 @@ from typing import Any
 import requests
 import streamlit as st
 
-API_BASE_URL = os.getenv("BOOKSTORE_API_URL", "http://127.0.0.1:8000")
+API_BASE_URL = os.getenv("BOOKSTORE_API_URL", "http://127.0.0.1:8000").rstrip("/")
 CATEGORIES = ["Tất cả", "System Design", "Software Engineering", "Data Science", "Văn học"]
 
 QUICK_PROMPTS = [
