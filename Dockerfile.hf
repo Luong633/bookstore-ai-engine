@@ -1,0 +1,58 @@
+# ===== Stage 1: Builder =====
+FROM python:3.11-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=120
+
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+RUN pip install --upgrade pip && \
+    pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+# ===== Stage 2: Runtime (1 container: FastAPI noi bo + Streamlit UI) =====
+FROM python:3.11-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    HF_HOME=/home/appuser/.cache/huggingface \
+    BOOKSTORE_API_URL=http://127.0.0.1:8000 \
+    TOKENIZERS_PARALLELISM=false \
+    OMP_NUM_THREADS=1 \
+    PORT=7860
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /opt/venv /opt/venv
+COPY src/ ./src/
+COPY data/raw/ ./data/raw/
+COPY scripts/start_all.sh ./scripts/start_all.sh
+
+RUN sed -i 's/\r$//' /app/scripts/start_all.sh \
+    && chmod +x /app/scripts/start_all.sh \
+    && useradd --create-home --uid 1000 --shell /bin/bash appuser \
+    && mkdir -p /app/data/processed /app/data/vector_db /home/appuser/.cache/huggingface \
+    && chown -R appuser:appuser /app /home/appuser
+
+USER appuser
+
+EXPOSE 7860
+
+CMD ["sh", "/app/scripts/start_all.sh"]
