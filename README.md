@@ -47,6 +47,17 @@ flowchart TB
     end
 ```
 
+
+### Minh họa giao diện & API
+
+| RAG Chat đa lượt (Streaming SSE & Trích dẫn) | Hybrid Search + Explainable AI Inspector |
+| :---: | :---: |
+| ![RAG Chat Streaming](docs/images/01_rag_chat_streaming.png) | ![Hybrid Search Inspector](docs/images/02_hybrid_search_inspector.png) |
+
+| Gợi ý sách ngữ nghĩa (Recommendations) | Swagger UI — 7 Microservice Endpoints |
+| :---: | :---: |
+| ![Recommendations](docs/images/03_recommendations_tab.png) | ![Swagger API Docs](docs/images/04_swagger_api_docs.png) |
+
 ### Các mô hình & cấu hình mặc định
 | Thành phần | Mô hình / Thuật toán | Tệp cấu hình |
 | --- | --- | --- |
